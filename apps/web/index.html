@@ -1,0 +1,667 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#020105" />
+    <title>Merry Christmas · 定制三维粒子圣诞树</title>
+  </head>
+  <body>
+    <main id="stage" class="stage" aria-label="三维粒子圣诞树互动贺卡">
+      <img
+        id="scene-poster"
+        class="scene-poster"
+        alt=""
+        aria-hidden="true"
+        decoding="sync"
+      />
+      <canvas
+        id="scene-canvas"
+        class="scene-canvas"
+        tabindex="0"
+        aria-label="三维粒子圣诞树画布，可使用方向键旋转视角、加减号缩放、Home 键恢复默认视角"
+      ></canvas>
+
+      <!-- Slow-network loading indicator for /c/:slug -->
+      <div id="card-loading-pill" class="card-loading-pill" hidden>
+        正在打开贺卡…
+      </div>
+
+      <!-- Top Header Region: Preview Banner + Title + Always-Visible Camera Guard -->
+      <div class="top-overlay">
+        <div id="preview-banner" class="preview-banner" hidden>
+          <span class="preview-banner-text">
+            收件人视角预览（点亮仅做本地演示）
+          </span>
+          <button
+            type="button"
+            id="btn-exit-preview"
+            class="pill-btn pill-btn--accent"
+          >
+            返回分享结果
+          </button>
+        </div>
+
+        <div class="top-main-row">
+          <h1 id="greeting-title" class="greeting-title" lang="en">
+            Merry Christmas
+          </h1>
+
+          <!-- Independent Camera Guard & Constellation Mirror (never fades on idle; close button stays visible even when UI is hidden) -->
+          <aside
+            id="camera-guard-widget"
+            class="camera-guard-widget"
+            aria-label="摄像头手势状态"
+            hidden
+          >
+            <div id="mirror-frame" class="mirror-frame" hidden>
+              <canvas
+                id="constellation-mirror"
+                class="constellation-mirror"
+                width="160"
+                height="118"
+                aria-hidden="true"
+              ></canvas>
+              <span id="mirror-posture-badge" class="mirror-posture-badge">
+                等待手入镜
+              </span>
+            </div>
+            <button
+              type="button"
+              id="btn-camera-guard-stop"
+              class="pill-btn pill-btn--camera-stop"
+            >
+              关闭摄像头
+            </button>
+          </aside>
+        </div>
+      </div>
+
+      <p class="visually-hidden">
+        纯黑星空下的三维粒子圣诞树，螺旋流光丝带盘绕树身汇入树顶五角星，底部环绕星系星盘，细雪缓缓飘落。
+      </p>
+
+      <!-- Bottom HUD: stacked cleanly on narrow mobile -->
+      <div id="hud-bottom" class="hud-bottom">
+        <div class="hud-left-stack">
+          <!-- Sealed Star-Seed Card (shown while summon card is not yet unsealed) -->
+          <section
+            id="seal-panel"
+            class="seal-panel"
+            aria-label="待唤醒的圣诞贺卡"
+            hidden
+          >
+            <p id="seal-recipient" class="wish-recipient"></p>
+            <p class="seal-instruction">
+              开启摄像头后张开手掌，或使用星轨进度、自动生长。树长到 100% 时，祝福会自动展开。
+            </p>
+            <div class="seal-actions">
+              <button
+                type="button"
+                id="btn-seal-camera"
+                class="pill-btn pill-btn--primary"
+              >
+                开启摄像头
+              </button>
+              <button
+                type="button"
+                id="btn-seal-direct-open"
+                class="pill-btn pill-btn--ghost"
+              >
+                直接展开祝福
+              </button>
+            </div>
+            <p class="privacy-microcopy">
+              手势在本机识别，摄像头画面不会上传。
+            </p>
+          </section>
+
+          <!-- Unsealed Recipient Wish Note Card -->
+          <section
+            id="wish-panel"
+            class="wish-panel"
+            aria-label="圣诞祝福便签"
+            hidden
+          >
+            <div class="wish-panel-header">
+              <p
+                id="wish-recipient"
+                class="wish-recipient"
+                tabindex="-1"
+              ></p>
+              <button
+                type="button"
+                id="btn-toggle-wish"
+                class="text-link-btn"
+                aria-expanded="true"
+                aria-controls="wish-body-wrap"
+              >
+                收起祝福
+              </button>
+            </div>
+
+            <div id="wish-body-wrap" class="wish-body-wrap">
+              <p id="wish-full-headline" class="wish-full-headline" hidden></p>
+              <p id="wish-message" class="wish-message"></p>
+              <p id="wish-sender" class="wish-sender" hidden></p>
+            </div>
+
+            <div id="wish-actions" class="wish-actions">
+              <button
+                type="button"
+                id="btn-spark"
+                class="pill-btn pill-btn--gold"
+              >
+                ✦ 点亮一颗星
+              </button>
+              <button
+                type="button"
+                id="btn-make-own"
+                class="pill-btn pill-btn--ghost"
+              >
+                我也做一张
+              </button>
+            </div>
+            <p id="spark-feedback" class="inline-feedback" hidden></p>
+          </section>
+
+          <!-- Error / Fallback Notice Bar -->
+          <section
+            id="notice-panel"
+            class="notice-panel"
+            aria-label="贺卡状态提示"
+            hidden
+          >
+            <p id="notice-text" class="notice-text"></p>
+            <div class="notice-actions">
+              <button
+                type="button"
+                id="btn-retry-load"
+                class="pill-btn pill-btn--accent"
+                hidden
+              >
+                重新加载
+              </button>
+              <button
+                type="button"
+                id="btn-notice-create"
+                class="pill-btn pill-btn--ghost"
+              >
+                定制一张新的
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <div class="hud-right-stack">
+          <!-- Unified Star-Track & Hand-Gesture Control Panel -->
+          <section
+            id="gesture-stage-panel"
+            class="gesture-stage-panel"
+            aria-label="星轨生长与隔空手势控制"
+            hidden
+          >
+            <div class="stage-panel-top">
+              <label for="input-reveal-slider" class="stage-slider-label">
+                星轨进度
+              </label>
+              <span id="reveal-stage-readout" class="stage-readout">
+                100% · 树顶星已点亮
+              </span>
+              <button
+                type="button"
+                id="btn-close-stage-panel"
+                class="text-link-btn"
+              >
+                收起
+              </button>
+            </div>
+
+            <input
+              type="range"
+              id="input-reveal-slider"
+              class="reveal-slider"
+              min="0"
+              max="100"
+              step="1"
+              value="100"
+              aria-valuetext="100%，树顶星已点亮"
+            />
+
+            <div class="stage-panel-controls">
+              <button
+                type="button"
+                id="btn-auto-grow"
+                class="pill-btn pill-btn--accent"
+              >
+                重新生长
+              </button>
+              <button
+                type="button"
+                id="btn-panel-camera"
+                class="pill-btn pill-btn--primary"
+              >
+                开启摄像头
+              </button>
+              <button
+                type="button"
+                id="btn-resume-gesture-progress"
+                class="pill-btn pill-btn--ghost"
+                hidden
+              >
+                恢复手势控制
+              </button>
+            </div>
+
+            <div id="camera-running-options" class="camera-running-options" hidden>
+              <button
+                type="button"
+                id="btn-palm-follow"
+                class="pill-btn pill-btn--toggle"
+                aria-pressed="false"
+              >
+                <span class="status-dot" aria-hidden="true"></span>
+                掌心随动
+              </button>
+              <button
+                type="button"
+                id="btn-mirror-video"
+                class="pill-btn pill-btn--toggle"
+                aria-pressed="false"
+              >
+                <span class="status-dot" aria-hidden="true"></span>
+                显示镜像画面
+              </button>
+              <span class="palm-follow-hint">
+                张手放大生长 · 握拳聚拢缩小 · 轻捏摘星
+              </span>
+            </div>
+
+            <p id="camera-status-text" class="privacy-microcopy">
+              手势在本机识别，摄像头画面不会上传。
+            </p>
+          </section>
+
+          <!-- Bottom-Right Micro Control Dock -->
+          <nav id="control-dock" class="control-dock" aria-label="场景控制栏">
+            <button
+              type="button"
+              id="btn-open-customize"
+              class="pill-btn pill-btn--primary"
+            >
+              定制祝福
+            </button>
+            <button
+              type="button"
+              id="btn-open-gesture"
+              class="pill-btn pill-btn--accent"
+              aria-expanded="false"
+              aria-controls="gesture-stage-panel"
+            >
+              隔空手势
+            </button>
+            <button
+              type="button"
+              id="btn-open-growth"
+              class="pill-btn pill-btn--ghost"
+              aria-expanded="false"
+              aria-controls="gesture-stage-panel"
+            >
+              生长演示
+            </button>
+            <button
+              type="button"
+              id="btn-music-box"
+              class="pill-btn pill-btn--toggle"
+              aria-pressed="false"
+            >
+              <span class="status-dot" aria-hidden="true"></span>
+              八音盒
+            </button>
+            <button
+              type="button"
+              id="btn-motion-toggle"
+              class="pill-btn pill-btn--ghost"
+              hidden
+            >
+              播放动画
+            </button>
+            <button
+              type="button"
+              id="btn-reset-view"
+              class="pill-btn pill-btn--ghost"
+              hidden
+            >
+              视角回正
+            </button>
+            <button
+              type="button"
+              id="btn-hide-ui"
+              class="pill-btn pill-btn--ghost"
+            >
+              隐藏界面
+            </button>
+          </nav>
+        </div>
+      </div>
+
+      <!-- Minimal >=44x44px restore trigger when UI is hidden -->
+      <button type="button" id="btn-show-ui" class="restore-ui-btn" hidden>
+        显示界面
+      </button>
+    </main>
+
+    <!-- Native Top-Layer Customization & Share Modal Dialog -->
+    <dialog
+      id="customize-dialog"
+      class="customize-dialog"
+      closedby="any"
+      aria-labelledby="customize-title"
+    >
+      <!-- Form View -->
+      <div id="dialog-form-view" class="dialog-sheet">
+        <header class="dialog-header">
+          <div>
+            <h1 id="customize-title" class="dialog-title">定制专属圣诞树</h1>
+            <p class="dialog-subtitle">
+              挑一套配色、写下称呼和祝福，生成独立链接发给朋友。
+            </p>
+          </div>
+          <button
+            type="button"
+            id="btn-dialog-close-top"
+            class="icon-close-btn"
+            aria-label="关闭"
+          >
+            关闭
+          </button>
+        </header>
+
+        <form id="customize-form" class="dialog-body" novalidate>
+          <!-- Preset Theme Selector -->
+          <fieldset class="preset-fieldset">
+            <legend class="field-label">主题配色</legend>
+            <div class="preset-grid">
+              <label class="preset-card">
+                <input
+                  type="radio"
+                  name="presetId"
+                  value="douyin-rose-gold"
+                  checked
+                />
+                <span class="preset-swatches" aria-hidden="true">
+                  <i style="background: #f6a8c9"></i>
+                  <i style="background: #fff3f8"></i>
+                  <i style="background: #f4be62"></i>
+                </span>
+                <span class="preset-name">原片樱粉流金</span>
+              </label>
+
+              <label class="preset-card">
+                <input type="radio" name="presetId" value="midnight-amber" />
+                <span class="preset-swatches" aria-hidden="true">
+                  <i style="background: #ffd88a"></i>
+                  <i style="background: #fff7e6"></i>
+                  <i style="background: #d98a36"></i>
+                </span>
+                <span class="preset-name">黑金琥珀星盘</span>
+              </label>
+
+              <label class="preset-card">
+                <input type="radio" name="presetId" value="aurora-snow" />
+                <span class="preset-swatches" aria-hidden="true">
+                  <i style="background: #9ad8ff"></i>
+                  <i style="background: #f5faff"></i>
+                  <i style="background: #b79cff"></i>
+                </span>
+                <span class="preset-name">初雪极光银蓝</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Reveal Mode Selector (V2 Innovation) -->
+          <fieldset class="preset-fieldset">
+            <legend class="field-label">对方打开链接时的呈现方式</legend>
+            <div class="reveal-mode-stack">
+              <label class="mode-option-card">
+                <input
+                  type="radio"
+                  name="revealMode"
+                  value="summon"
+                  checked
+                />
+                <div class="mode-option-copy">
+                  <span class="mode-option-title">星种封印</span>
+                  <span class="mode-option-desc">
+                    先看到一颗星种，可张开手掌、滑动星轨唤醒圣诞树，也可直接读祝福
+                  </span>
+                </div>
+              </label>
+
+              <label class="mode-option-card">
+                <input type="radio" name="revealMode" value="instant" />
+                <div class="mode-option-copy">
+                  <span class="mode-option-title">直接呈现</span>
+                  <span class="mode-option-desc">
+                    打开即见完整粒子圣诞树与祝福便签
+                  </span>
+                </div>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Field 1: Headline (Optional) -->
+          <div class="field">
+            <div class="field-label-row">
+              <label for="input-headline" class="field-label">
+                画面主标题 <span class="badge-optional">选填</span>
+              </label>
+              <span id="count-headline" class="char-counter" aria-hidden="true"
+                >0 / 36</span
+              >
+            </div>
+            <span id="hint-headline" class="field-hint">
+              留空默认显示 Merry Christmas，最多 36 个字符
+            </span>
+            <input
+              type="text"
+              id="input-headline"
+              name="headline"
+              autocomplete="off"
+              placeholder="例如：Merry Christmas"
+              aria-invalid="false"
+              aria-describedby="hint-headline"
+              data-error="error-headline"
+            />
+            <div id="error-headline" class="error-msg">
+              <span role="img" aria-label="错误">⚠</span>
+              <span class="error-text">画面主标题最多 36 个字符</span>
+            </div>
+          </div>
+
+          <!-- Field 2: Recipient (Required) -->
+          <div class="field">
+            <div class="field-label-row">
+              <label for="input-recipient" class="field-label">
+                送给谁 <span class="badge-required">必填</span>
+              </label>
+              <span id="count-recipient" class="char-counter" aria-hidden="true"
+                >0 / 24</span
+              >
+            </div>
+            <span id="hint-recipient" class="field-hint">
+              对方打开链接时看到的称呼，1–24 个字符
+            </span>
+            <input
+              type="text"
+              id="input-recipient"
+              name="recipient"
+              required
+              autocomplete="off"
+              placeholder="例如：阿宁"
+              aria-invalid="false"
+              aria-describedby="hint-recipient"
+              data-error="error-recipient"
+            />
+            <div id="error-recipient" class="error-msg">
+              <span role="img" aria-label="错误">⚠</span>
+              <span class="error-text">请填写收件人称呼</span>
+            </div>
+          </div>
+
+          <!-- Field 3: Message (Required) -->
+          <div class="field">
+            <div class="field-label-row">
+              <label for="input-message" class="field-label">
+                祝福内容 <span class="badge-required">必填</span>
+              </label>
+              <span id="count-message" class="char-counter" aria-hidden="true"
+                >0 / 120</span
+              >
+            </div>
+            <span id="hint-message" class="field-hint">
+              写一句想对 TA 说的话，1–120 个字符（最多 6 行）
+            </span>
+            <textarea
+              id="input-message"
+              name="message"
+              rows="3"
+              required
+              placeholder="例如：愿今年冬天的每一片星光都落在你肩上，圣诞快乐。"
+              aria-invalid="false"
+              aria-describedby="hint-message"
+              data-error="error-message"
+            ></textarea>
+            <div id="error-message" class="error-msg">
+              <span role="img" aria-label="错误">⚠</span>
+              <span class="error-text">请填写祝福内容</span>
+            </div>
+          </div>
+
+          <!-- Field 4: Sender (Optional) -->
+          <div class="field">
+            <div class="field-label-row">
+              <label for="input-sender" class="field-label">
+                你的署名 <span class="badge-optional">选填</span>
+              </label>
+              <span id="count-sender" class="char-counter" aria-hidden="true"
+                >0 / 24</span
+              >
+            </div>
+            <span id="hint-sender" class="field-hint">
+              留空则不显示署名，最多 24 个字符
+            </span>
+            <input
+              type="text"
+              id="input-sender"
+              name="sender"
+              autocomplete="name"
+              placeholder="例如：小周"
+              aria-invalid="false"
+              aria-describedby="hint-sender"
+              data-error="error-sender"
+            />
+            <div id="error-sender" class="error-msg">
+              <span role="img" aria-label="错误">⚠</span>
+              <span class="error-text">署名最多 24 个字符</span>
+            </div>
+          </div>
+
+          <div id="form-submit-error" class="submit-error-banner" hidden>
+            <span role="img" aria-label="错误">⚠</span>
+            <span id="form-submit-error-text"></span>
+          </div>
+
+          <footer class="dialog-footer">
+            <div class="draft-note">草稿保存在当前标签页</div>
+            <div class="dialog-footer-btns">
+              <button
+                type="button"
+                id="btn-dialog-cancel"
+                class="pill-btn pill-btn--ghost"
+              >
+                关闭
+              </button>
+              <button
+                type="submit"
+                id="btn-submit-card"
+                class="pill-btn pill-btn--primary"
+              >
+                生成专属链接
+              </button>
+            </div>
+          </footer>
+        </form>
+      </div>
+
+      <!-- Result Share View -->
+      <div id="dialog-result-view" class="dialog-sheet" hidden>
+        <header class="dialog-header">
+          <div>
+            <h1 id="result-title" class="dialog-title" tabindex="-1">
+              专属圣诞树已生成
+            </h1>
+            <p class="dialog-subtitle">复制链接，发给朋友即可。</p>
+          </div>
+          <button
+            type="button"
+            id="btn-result-close-top"
+            class="icon-close-btn"
+            aria-label="关闭"
+          >
+            关闭
+          </button>
+        </header>
+
+        <div class="dialog-body result-body">
+          <label for="output-share-url" class="field-label">专属贺卡链接</label>
+          <input
+            type="text"
+            id="output-share-url"
+            class="share-url-input"
+            readonly
+          />
+          <button
+            type="button"
+            id="btn-copy-url"
+            class="pill-btn pill-btn--primary full-width-btn"
+          >
+            复制链接
+          </button>
+          <p id="copy-feedback" class="copy-feedback" hidden></p>
+
+          <div class="result-secondary-actions">
+            <button
+              type="button"
+              id="btn-preview-recipient"
+              class="pill-btn pill-btn--accent"
+            >
+              预览收件人视角
+            </button>
+            <button
+              type="button"
+              id="btn-continue-edit"
+              class="pill-btn pill-btn--ghost"
+            >
+              继续编辑
+            </button>
+            <button
+              type="button"
+              id="btn-create-another"
+              class="pill-btn pill-btn--ghost"
+            >
+              再做一张
+            </button>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <div id="live-announcer" aria-live="polite" class="visually-hidden"></div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

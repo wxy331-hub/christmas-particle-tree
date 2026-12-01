@@ -30,7 +30,7 @@
 - `code` 枚举：
   - `INVALID_JSON`（`400`）
   - `PAYLOAD_TOO_LARGE`（`413`）
-  - `VALIDATION_ERROR`（`400`，附带 `field`：`"presetId" | "headline" | "recipient" | "message" | "sender" | "clientToken"`）
+  - `VALIDATION_ERROR`（`400`，附带 `field`：`"presetId" | "revealMode" | "headline" | "recipient" | "message" | "sender" | "clientToken"`）
   - `INVALID_SLUG`（`400`，当 `:slug` 不匹配 `^[A-Za-z0-9]{6,12}$` 时返回）
   - `CARD_NOT_FOUND`（`404`，当 `:slug` 格式合法但记录不存在时返回）
   - `RATE_LIMITED`（`429`，同时设置 HTTP 响应头 `Retry-After: <seconds>` 并在 JSON `error.retryAfterSeconds` 返回正整数秒数）
@@ -49,6 +49,7 @@
 | 字段 | 必填 | 默认值（空字符串或缺省时） | 清洗后字符数上限 | 校验失败错误文案（`error.message`） |
 | :--- | :--- | :--- | :--- | :--- |
 | `presetId` | 选填 | `"douyin-rose-gold"` | 枚举：`"douyin-rose-gold" \| "midnight-amber" \| "aurora-snow"` | `"不支持的主题配色"` |
+| `revealMode` | 选填 | `"instant"`（兼容 V1 缺省请求；前端新建表单默认传 `"summon"`） | 枚举：`"instant" \| "summon"` | `"不支持的呈现方式"` |
 | `headline` | 选填 | `"Merry Christmas"` | `0..36`（清洗后为空串则回落 `"Merry Christmas"`；禁止换行） | 超长：`"画面主标题最多 36 个字符"` |
 | `recipient` | **必填** | — | `1..24`（禁止换行） | 为空：`"请填写收件人称呼"`；超长：`"收件人称呼最多 24 个字符"` |
 | `message` | **必填** | — | `1..120`（允许 `\n`，最多 6 行） | 为空：`"请填写祝福内容"`；超长：`"祝福内容最多 120 个字符"` |
@@ -104,6 +105,7 @@
   ```json
   {
     "presetId": "douyin-rose-gold",
+    "revealMode": "summon",
     "headline": "Merry Christmas",
     "recipient": "阿宁",
     "message": "愿今年冬天的每一片星光都落在你肩上，圣诞快乐🎄",
@@ -116,6 +118,7 @@
     "card": {
       "slug": "k9Xm2pQ7",
       "presetId": "douyin-rose-gold",
+      "revealMode": "summon",
       "headline": "Merry Christmas",
       "recipient": "阿宁",
       "message": "愿今年冬天的每一片星光都落在你肩上，圣诞快乐🎄",
@@ -127,6 +130,7 @@
     "sharePath": "/c/k9Xm2pQ7"
   }
   ```
+  *(注：`GET /api/cards/:slug` 返回的 `card` 对象同样包含 `revealMode: "instant" | "summon"`；对已有旧 SQLite 库若缺 `reveal_mode` 列须自动平滑迁移补列 `DEFAULT 'instant'`。)*
 
 ### 4.4 `GET /api/cards/:slug`
 按短码读取定制贺卡详情并原子递增 `viewCount`（`+1`）。若附带可选查询参数或请求头 `X-Spark-Token: <clientToken>`（合法格式 `^[A-Za-z0-9_-]{8,64}$`），同时返回 `viewerHasSparked: boolean` 以便同一浏览器刷新后恢复“星光已送达”状态！
