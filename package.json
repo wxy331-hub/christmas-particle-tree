@@ -1,0 +1,26 @@
+{
+  "name": "christmas-particle-tree-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck",
+    "dev:server": "pnpm --filter @christmas/server dev",
+    "dev:web": "pnpm --filter @christmas/web dev",
+    "dev:static": "pnpm --filter @christmas/static-card dev",
+    "preview:static": "pnpm --filter @christmas/static-card preview --port 4173 --strictPort",
+    "preview:web": "pnpm --filter @christmas/web preview --port 4174 --strictPort"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}
