@@ -1,9 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { isIP } from "node:net";
-import { openCardDatabase } from "./db.js";
+import { BlockList, isIP } from "node:net";
+import { openCardDatabase, randomSlug } from "./db.js";
 import { ApiError, cardNotFound } from "./errors.js";
 import { presets } from "./presets.js";
 import { SlidingWindowRateLimiter, type RateLimitOptions } from "./rateLimit.js";
+import { buildPublicShareUrl, encodeShareCardHash, maxShareUrlLength } from "./shareCodec.js";
 import { findStaticRoot, serveStatic } from "./static.js";
 import { optionalToken, requireSparkToken, validateCard, validateSlug } from "./validation.js";
 
@@ -17,10 +18,19 @@ export interface AppServerOptions {
   trustProxy?: boolean | "loopback" | readonly string[];
   corsOrigin?: string | readonly string[];
   staticWebDir?: string;
+  publicShareOrigin?: string;
 }
 
 const maxBodyBytes = 16 * 1024;
 const jsonContentType = "application/json; charset=utf-8";
+const privateShareIps = new BlockList();
+privateShareIps.addAddress("127.0.0.1");
+privateShareIps.addAddress("0.0.0.0");
+privateShareIps.addAddress("::1", "ipv6");
+privateShareIps.addAddress("::", "ipv6");
+privateShareIps.addSubnet("10.0.0.0", 8);
+privateShareIps.addSubnet("172.16.0.0", 12);
+privateShareIps.addSubnet("192.168.0.0", 16);
 
 function json(response: ServerResponse, status: number, body: unknown) {
   response.writeHead(status, { "Content-Type": jsonContentType });
@@ -53,6 +63,7 @@ async function readJson(request: IncomingMessage, allowEmpty = false): Promise<u
 function matchRoute(path: string) {
   if (path === "/api/health") return { name: "health", method: "GET" } as const;
   if (path === "/api/presets") return { name: "presets", method: "GET" } as const;
+  if (path === "/api/share-config") return { name: "shareConfig", method: "GET" } as const;
   if (path === "/api/cards") return { name: "create", method: "POST" } as const;
   const card = /^\/api\/cards\/([^/]+)(\/spark)?$/.exec(path);
   if (!card?.[1]) return undefined;
@@ -72,6 +83,29 @@ export function parseTrustProxy(raw?: string): NonNullable<AppServerOptions["tru
   if (value === "true" || value === "1") return true;
   if (value === "loopback") return "loopback";
   return value.split(",").map(ip => ip.trim()).filter(Boolean);
+}
+
+/** 分享基址包含部署子路径，例如 https://example.com/cards/。 */
+export function parsePublicShareOrigin(raw?: string): string | null {
+  const value = raw?.trim();
+  if (!value) return null;
+  const url = URL.parse(value);
+  if (!url || !/^https:\/\/[^/\\]/i.test(value) || /[\\\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error("PUBLIC_SHARE_ORIGIN 必须是完整有效的 https:// 公网地址");
+  }
+  // URL.search 与 URL.hash 对空的 ? 和 # 都返回空串，须检查原始分隔符。
+  if (url.username || url.password || /[?#]/.test(value)) {
+    throw new Error("PUBLIC_SHARE_ORIGIN 不能包含用户名、密码、查询参数或片段");
+  }
+  const host = url.hostname.replace(/\.$/, "");
+  const ip = host.startsWith("[") ? host.slice(1, -1) : host;
+  const family = isIP(ip);
+  if (host === "localhost" || host.endsWith(".local") ||
+      (family && privateShareIps.check(ip, family === 6 ? "ipv6" : "ipv4"))) {
+    throw new Error("PUBLIC_SHARE_ORIGIN 必须使用公网主机，不能指向本机或内网地址");
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "") + "/";
+  return url.href;
 }
 
 function normalizeIp(value: string): string | undefined {
@@ -124,6 +158,8 @@ export function createAppServer(options: AppServerOptions = {}) {
   const origins = configured === undefined ? undefined : new Set(
     (typeof configured === "string" ? configured.split(",") : configured).map(origin => origin.trim()),
   );
+  const publicShareOrigin = parsePublicShareOrigin(options.publicShareOrigin);
+  const staticMountPath = publicShareOrigin ? new URL(publicShareOrigin).pathname : "/";
   const staticRoot = findStaticRoot(options.staticWebDir);
   const db = openCardDatabase(options.dbPath ?? "./data/christmas.sqlite");
 
@@ -133,7 +169,7 @@ export function createAppServer(options: AppServerOptions = {}) {
     const path = queryAt < 0 ? target : target.slice(0, queryAt);
     if (path !== "/api" && !path.startsWith("/api/")) {
       if (staticRoot && (request.method === "GET" || request.method === "HEAD") &&
-          await serveStatic(staticRoot, path, request.method === "HEAD", response)) return;
+          await serveStatic(staticRoot, path, request.method === "HEAD", response, staticMountPath)) return;
       throw new ApiError(404, "NOT_FOUND", "未找到该资源");
     }
 
@@ -168,12 +204,22 @@ export function createAppServer(options: AppServerOptions = {}) {
       case "presets":
         json(response, 200, { presets });
         return;
+      case "shareConfig":
+        json(response, 200, { publicShareOrigin, shareProtocol: "card-v1", maxShareUrlLength });
+        return;
       case "create": {
         checkLimit(createLimit, clientIp(request, trustProxy));
         const input = validateCard(await readJson(request));
-        const card = db.createCard(input, new Date(now()).toISOString());
-        json(response, 201, { card, sharePath: "/c/" + card.slug });
-        return;
+        const createdAt = new Date(now()).toISOString();
+        for (;;) {
+          const slug = randomSlug();
+          const shareHash = encodeShareCardHash({ id: slug, ...input });
+          const publicShareUrl = buildPublicShareUrl(publicShareOrigin, shareHash);
+          const card = db.tryCreateCard(slug, input, createdAt);
+          if (!card) continue;
+          json(response, 201, { card, sharePath: "/c/" + slug, shareHash, publicShareUrl });
+          return;
+        }
       }
       case "view": {
         const query = new URLSearchParams(queryAt < 0 ? "" : target.slice(queryAt + 1));

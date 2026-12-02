@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#020105" />
+    <meta name="theme-color" content="#132342" />
     <title>Merry Christmas · 定制三维粒子圣诞树</title>
     <style>
       html.is-card-route-booting .scene-poster,
@@ -16,7 +16,10 @@
       }
     </style>
     <script>
-      if (/^\/c\/[^/?#]+\/?$/.test(window.location.pathname)) {
+      if (
+        /^\/c\/[^/?#]+\/?$/.test(window.location.pathname) ||
+        window.location.hash.startsWith("#card=")
+      ) {
         document.documentElement.classList.add("is-card-route-booting");
       }
     </script>
@@ -93,7 +96,7 @@
       </div>
 
       <p class="visually-hidden">
-        纯黑星空下的三维粒子圣诞树，螺旋流光丝带盘绕树身汇入树顶五角星，底部环绕星系星盘，细雪缓缓飘落。
+        流动极光夜空下的三维粒子圣诞树，螺旋流光丝带盘绕树身汇入树顶五角星，底部环绕星系星盘，六角冰晶雪花缓缓飘落。张开手掌或点击“进入五境”，圣诞树如天女散花般散开，可挑选五段粒子动画观看。
       </p>
 
       <!-- Bottom HUD: stacked cleanly on narrow mobile -->
@@ -274,6 +277,7 @@
                 id="btn-palm-follow"
                 class="pill-btn pill-btn--toggle"
                 aria-pressed="false"
+                hidden
               >
                 <span class="status-dot" aria-hidden="true"></span>
                 掌心随动
@@ -288,7 +292,7 @@
                 显示镜像画面
               </button>
               <span class="palm-follow-hint">
-                张手放大生长 · 握拳聚拢缩小 · 轻捏摘星
+                张开手掌进入五境 · 挥手选作品 · 微收再张掌播放 · 握拳回树
               </span>
             </div>
 
@@ -305,6 +309,13 @@
               class="pill-btn pill-btn--primary"
             >
               定制祝福
+            </button>
+            <button
+              type="button"
+              id="btn-open-showcase"
+              class="pill-btn pill-btn--gold"
+            >
+              进入五境
             </button>
             <button
               type="button"
@@ -360,6 +371,74 @@
         </div>
       </div>
 
+      <!-- Five-Scene Showcase HUD (visible after scatter) -->
+      <section
+        id="showcase-hud"
+        class="showcase-hud"
+        aria-label="五境作品选择"
+        hidden
+      >
+        <div id="showcase-title-card" class="showcase-title-card">
+          <p id="showcase-scene-index" class="showcase-scene-index">01 / 05</p>
+          <h2 id="showcase-scene-title" class="showcase-scene-title">星际轨道</h2>
+          <p id="showcase-scene-subtitle" class="showcase-scene-subtitle"></p>
+        </div>
+
+        <div id="showcase-select-row" class="showcase-select-row">
+          <button
+            type="button"
+            id="btn-scene-prev"
+            class="pill-btn pill-btn--ghost showcase-arrow"
+            aria-label="上一幕"
+          >
+            ‹
+          </button>
+          <div
+            id="gallery-dock"
+            class="gallery-dock"
+            role="tablist"
+            aria-label="星光图鉴，选择要播放的作品"
+          ></div>
+          <button
+            type="button"
+            id="btn-scene-next"
+            class="pill-btn pill-btn--ghost showcase-arrow"
+            aria-label="下一幕"
+          >
+            ›
+          </button>
+        </div>
+
+        <div id="showcase-select-actions" class="showcase-actions">
+          <button type="button" id="btn-scene-play" class="pill-btn pill-btn--primary">
+            播放
+          </button>
+          <button type="button" id="btn-reform-tree" class="pill-btn pill-btn--ghost">
+            回到圣诞树
+          </button>
+        </div>
+
+        <div id="showcase-play-capsule" class="showcase-play-capsule" hidden>
+          <span id="play-capsule-title" class="play-capsule-title"></span>
+          <progress
+            id="play-capsule-progress"
+            class="play-capsule-progress"
+            max="1"
+            value="0"
+            aria-label="播放进度"
+          ></progress>
+          <button type="button" id="btn-back-to-select" class="pill-btn pill-btn--ghost">
+            返回选片
+          </button>
+          <button type="button" id="btn-play-reform" class="pill-btn pill-btn--ghost">
+            回到圣诞树
+          </button>
+        </div>
+      </section>
+
+      <p id="gesture-hint-bar" class="gesture-hint-bar" hidden></p>
+      <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
+
       <!-- Minimal >=44x44px restore trigger when UI is hidden -->
       <button type="button" id="btn-show-ui" class="restore-ui-btn" hidden>
         显示界面
@@ -379,7 +458,7 @@
           <div>
             <h1 id="customize-title" class="dialog-title">定制专属圣诞树</h1>
             <p class="dialog-subtitle">
-              挑一套配色、写下称呼和祝福，生成独立链接发给朋友。
+              挑一套配色、写下称呼和祝福，生成链接发给朋友，对方用手机直接打开。
             </p>
           </div>
           <button
@@ -531,11 +610,11 @@
                 祝福内容 <span class="badge-required">必填</span>
               </label>
               <span id="count-message" class="char-counter" aria-hidden="true"
-                >0 / 120</span
+                >0 / 160</span
               >
             </div>
             <span id="hint-message" class="field-hint">
-              写一句想对 TA 说的话，1–120 个字符（最多 6 行）
+              写一句想对 TA 说的话，1–160 个字符（最多 6 行）
             </span>
             <textarea
               id="input-message"
@@ -616,7 +695,7 @@
             <h1 id="result-title" class="dialog-title" tabindex="-1">
               专属圣诞树已生成
             </h1>
-            <p class="dialog-subtitle">复制链接，发给朋友即可。</p>
+            <p class="dialog-subtitle">把链接发给朋友，对方点开就能看到。</p>
           </div>
           <button
             type="button"
@@ -636,13 +715,29 @@
             class="share-url-input"
             readonly
           />
-          <button
-            type="button"
-            id="btn-copy-url"
-            class="pill-btn pill-btn--primary full-width-btn"
-          >
-            复制链接
-          </button>
+          <p id="share-local-warning" class="share-warning" hidden>
+            当前是本机预览地址，其他设备打不开。配置公网地址后即可分享。
+          </p>
+          <div class="share-btn-row">
+            <button
+              type="button"
+              id="btn-share-card"
+              class="pill-btn pill-btn--primary"
+              hidden
+            >
+              分享贺卡
+            </button>
+            <span class="copy-wrap">
+              <button
+                type="button"
+                id="btn-copy-url"
+                class="pill-btn pill-btn--primary full-width-btn"
+              >
+                复制链接
+              </button>
+              <span id="copy-status-bubble" class="copy-status-bubble" role="status"></span>
+            </span>
+          </div>
           <p id="copy-feedback" class="copy-feedback" hidden></p>
 
           <div class="result-secondary-actions">

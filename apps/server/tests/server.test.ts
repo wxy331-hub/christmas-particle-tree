@@ -6,7 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAppServer, parseTrustProxy, type AppServerOptions } from "../src/app.js";
+import { createAppServer, parsePublicShareOrigin, parseTrustProxy, type AppServerOptions } from "../src/app.js";
+import * as cardDatabase from "../src/db.js";
+import { buildPublicShareUrl, decodeShareCardHash, encodeShareCardHash, type ShareCardV1Payload } from "../src/shareCodec.js";
 import type { CardInput } from "../src/validation.js";
 
 const testDir = fileURLToPath(new URL(".", import.meta.url));
@@ -164,12 +166,13 @@ describe("贺卡 HTTP API", () => {
 
   it.each([
     ["headline", 36, "画面主标题最多 36 个字符"],
-    ["message", 120, "祝福内容最多 120 个字符"],
+    ["message", 160, "祝福内容最多 160 个字符"],
     ["sender", 24, "署名最多 24 个字符"],
   ] as const)("%s 接受长度上限并拒绝多一个字符", async (field, limit, message) => {
-    const value = "灯".repeat(limit);
+    const glyph = "👨‍👩‍👧";
+    const value = glyph.repeat(limit);
     expect(await createCard({ [field]: value })).toMatchObject({ [field]: value });
-    expectError(await post("/api/cards", { ...greeting, [field]: value + "灯" }), 400, "VALIDATION_ERROR",
+    expectError(await post("/api/cards", { ...greeting, [field]: value + glyph }), 400, "VALIDATION_ERROR",
       { field, message });
   });
 
@@ -327,6 +330,174 @@ describe("贺卡 HTTP API", () => {
     clockMs += 58_500;
     expect(json(await spark(second.slug, token), 200)).toEqual({ ...lit, slug: second.slug });
     expectRateLimited(await spark(second.slug, "another-visitor"), 2);
+  });
+});
+
+const shareOrigin = "https://wxy331-hub.github.io/christmas-particle-tree/";
+const shareContent = {
+  presetId: "midnight-amber", revealMode: "summon", headline: "冬日来信",
+  recipient: "阿宁", message: "平安夜\n圣诞快乐🎄", sender: "小周",
+} satisfies CardInput;
+const shareFields = { id: "Ab_0-9", ...shareContent } satisfies Omit<ShareCardV1Payload, "v">;
+
+function wireHash(payload: unknown) {
+  return "#card=v1." + Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+describe("无状态分享协议", () => {
+  it("按 V1 字段编码紧凑 UTF-8 JSON，可从 hash 或完整 URL 还原", () => {
+    const card = { v: 1, ...shareFields };
+    const hash = encodeShareCardHash(shareFields);
+    expect(hash).toBe(wireHash(card));
+    expect(hash).toMatch(/^#card=v1\.[A-Za-z0-9_-]+$/);
+    for (const input of [hash, shareOrigin + hash, shareOrigin + "?q=" + "x".repeat(2500) + hash]) {
+      expect(decodeShareCardHash(input)).toEqual({ ok: true, card });
+    }
+  });
+
+  it("解码返回建卡校验后的文本，接受 6 到 24 位分享 ID", () => {
+    for (const id of ["-ab_09", "x".repeat(24)]) {
+      const card = { v: 1, ...shareFields, id };
+      const hash = wireHash({ ...card, recipient: " 阿宁 ", message: " 平安夜\r\n圣诞快乐🎄 " });
+      expect(decodeShareCardHash(hash)).toEqual({ ok: true, card });
+    }
+  });
+
+  it("拒绝损坏的 base64url、非法 UTF-8、非法 JSON 及不完整的 V1 字段", () => {
+    const card = { v: 1, ...shareFields };
+    const invalidUtf8 = Buffer.from(JSON.stringify(card));
+    invalidUtf8[invalidUtf8.indexOf(Buffer.from("阿"))] = 0xff;
+    const malformed = [
+      "", "#other=v1.data", "#card=v1.", wireHash(card) + "=", "#card=v1.!", "#card=v1.YQ",
+      "#card=v1." + invalidUtf8.toString("base64url"), wireHash(null), wireHash([]),
+      ...[
+        { v: 2 }, { id: "short" }, { id: "a".repeat(25) }, { id: "Abc!23" }, { sender: undefined },
+        { headline: 42 }, { revealMode: "other" }, { presetId: "other" }, { recipient: "" },
+        { message: "雪".repeat(161) }, { message: "1\n2\n3\n4\n5\n6\n7" },
+      ].map(overrides => wireHash({ ...card, ...overrides })),
+    ];
+    for (const hash of malformed) {
+      expect(decodeShareCardHash(hash)).toEqual({ ok: false, reason: "INVALID_PAYLOAD" });
+    }
+  });
+
+  it("先检查原始 hash 的 2400 字符上限，再区分未知版本与损坏载荷", () => {
+    const card = { v: 1, ...shareFields };
+    const jsonBytes = Buffer.from(JSON.stringify(card));
+    // 1793 字节编码为 2391 个 base64url 字符，加上 9 个前缀字符恰为 2400。
+    const padded = Buffer.alloc(1793, " ");
+    jsonBytes.copy(padded);
+    const hash = "#card=v1." + padded.toString("base64url");
+    expect(hash).toHaveLength(2400);
+    expect(decodeShareCardHash(hash)).toEqual({ ok: true, card });
+    const over = "#card=v1." + Buffer.concat([padded, Buffer.from(" ")]).toString("base64url");
+    expect(over).toHaveLength(2401);
+    for (const input of [over, shareOrigin + over, over.replace("v1.", "v2.")]) {
+      expect(decodeShareCardHash(input)).toEqual({ ok: false, reason: "INVALID_PAYLOAD" });
+    }
+    expect(decodeShareCardHash(hash.replace("v1.", "v2."))).toEqual({ ok: false, reason: "UNSUPPORTED_VERSION" });
+  });
+
+  it("公网 URL 恰好 1800 字符通过，多一个字符报告实际差额", () => {
+    const hash = encodeShareCardHash(shareFields);
+    const base = shareOrigin + "a".repeat(1799 - hash.length - shareOrigin.length) + "/";
+    expect(buildPublicShareUrl(base, hash)).toBe(base + hash);
+    expect(() => buildPublicShareUrl(base + "/", hash)).toThrow("链接超出 1 个字符，请精简文字或表情");
+    expect(buildPublicShareUrl(null, hash, 1)).toBeNull();
+  });
+});
+
+describe("公网分享配置与建卡", () => {
+  it("空配置返回 null，HTTPS 基址保留子路径和端口，统一以单个斜杠结尾", () => {
+    for (const empty of [undefined, "", " \t "]) expect(parsePublicShareOrigin(empty)).toBeNull();
+    expect(parsePublicShareOrigin("https://example.com")).toBe("https://example.com/");
+    expect(parsePublicShareOrigin(" " + shareOrigin + "// ")).toBe(shareOrigin);
+    expect(parsePublicShareOrigin("https://example.com:8443/a/b")).toBe("https://example.com:8443/a/b/");
+    for (const host of ["172.15.255.255", "172.32.0.1", "10.example.org", "[2001:db8::1]"]) {
+      expect(parsePublicShareOrigin("https://" + host)).toBe("https://" + host + "/");
+    }
+  });
+
+  it("拒绝 HTTP、凭据、query、hash、本机地址和 RFC1918 地址", () => {
+    const rejected = [
+      "bad URL", "https:example.com", "http://example.com", "https://user@example.com",
+      "https://user:pass@example.com", "https://example.com/?a=1", "https://example.com/#card",
+      "https://example.com/?", "https://example.com/#",
+      ...["LOCALHOST", "localhost.", "127.0.0.1", "0.0.0.0", "[::1]", "[::]", "[0:0:0:0:0:0:0:1]",
+        "10.1.2.3", "192.168.255.254", "172.16.0.1", "172.31.255.255", "printer.local", "PRINTER.local.",
+      ].map(host => "https://" + host + "/cards/"),
+    ];
+    for (const input of rejected) {
+      expect(() => parsePublicShareOrigin(input), input).toThrow(/PUBLIC_SHARE_ORIGIN/);
+    }
+  });
+
+  it.each([undefined, shareOrigin + "//"])("设置 %j 时，配置查询、OPTIONS 与建卡响应使用同一分享基址", async raw => {
+    const expectedOrigin = raw ? shareOrigin : null;
+    await listen({ publicShareOrigin: raw, corsOrigin: origin });
+    expect(json(await send("GET", "/api/share-config"), 200)).toEqual({
+      publicShareOrigin: expectedOrigin, shareProtocol: "card-v1", maxShareUrlLength: 1800,
+    });
+    const preflight = await send("OPTIONS", "/api/share-config", undefined, {
+      Origin: origin, "Access-Control-Request-Method": "GET",
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe(origin);
+    expect(preflight.headers["access-control-allow-methods"]?.split(/,\s*/)).toContain("GET");
+
+    const result = json<{ card: Card; sharePath: string; shareHash: string; publicShareUrl: string | null }>(
+      await post("/api/cards", { ...shareContent, recipient: " 阿宁 " }), 201);
+    expect(result.card).toMatchObject(shareContent);
+    expect(result.sharePath).toBe("/c/" + result.card.slug);
+    const payload = { v: 1, id: result.card.slug, ...shareContent };
+    expect(result.shareHash).toBe(wireHash(payload));
+    expect(result.publicShareUrl).toBe(expectedOrigin ? expectedOrigin + result.shareHash : null);
+    expect(decodeShareCardHash(result.shareHash)).toEqual({ ok: true, card: payload });
+  });
+
+  it("短码碰撞重试后，分享片段和公网链接引用实际写入的短码", async () => {
+    await listen({ publicShareOrigin: shareOrigin });
+    const slugs = vi.spyOn(cardDatabase, "randomSlug")
+      .mockReturnValueOnce("First001").mockReturnValueOnce("First001").mockReturnValueOnce("Second02");
+    try {
+      expect((await createCard()).slug).toBe("First001");
+      const result = json<{ card: Card; shareHash: string; publicShareUrl: string }>(
+        await post("/api/cards", shareContent), 201);
+      expect(result.card.slug).toBe("Second02");
+      expect(result.shareHash).toBe(wireHash({ v: 1, id: "Second02", ...shareContent }));
+      expect(result.publicShareUrl).toBe(shareOrigin + result.shareHash);
+      expect(json(await send("GET", "/api/cards/First001"), 200)).toMatchObject({ card: greeting });
+      expect(json(await send("GET", "/api/cards/Second02"), 200)).toMatchObject({ card: shareContent });
+    } finally {
+      slugs.mockRestore();
+    }
+  });
+
+  it("合法祝词生成的公网 URL 超限时返回 400，SQLite 记录数保持为 1", async () => {
+    const dir = await mkdtemp(join(testDir, ".share-db-test-"));
+    const dbPath = join(dir, "cards.sqlite");
+    try {
+      await listen({ dbPath, publicShareOrigin: shareOrigin });
+      await createCard();
+      const reader = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const count = reader.prepare("SELECT COUNT(*) AS count FROM cards");
+        expect(count.get()?.count).toBe(1);
+        const message = "👨‍👩‍👧".repeat(80);
+        const hash = wireHash({ v: 1, id: "Abcd1234", ...shareContent, message });
+        const excess = (shareOrigin + hash).length - 1800;
+        expect(excess).toBeGreaterThan(0);
+        expectError(await post("/api/cards", { ...shareContent, message }), 400, "VALIDATION_ERROR", {
+          field: "message", message: "链接超出 " + excess + " 个字符，请精简文字或表情",
+        });
+        expect(count.get()?.count).toBe(1);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      await closeServer?.();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -495,6 +666,28 @@ describe("可选静态托管", () => {
     await listen({ staticWebDir: join(fixtureDir, "missing") });
     expect(json(await send("GET", "/api/health"), 200)).toMatchObject({ sqlite: "ready" });
     expect((await send("GET", "/c/Abc12345")).status).toBe(404);
+  });
+
+  it("子路径按完整路径段挂载资源和 SPA，兼容原分享页并拒绝越界路径", async () => {
+    await listen({ staticWebDir: webDir, publicShareOrigin: shareOrigin });
+    const mount = "/christmas-particle-tree";
+    for (const path of [mount, mount + "/", mount + "/c/Abc12345", "/", "/c/Abc12345"]) {
+      const page = await send("GET", path);
+      expect(page.status).toBe(200);
+      expect(page.body).toBe(index);
+    }
+    const asset = mount + "/assets/theme.css";
+    expect((await send("GET", asset + "?v=3")).body).toBe(css);
+    const head = await send("HEAD", asset);
+    expect(head.status).toBe(200);
+    expect(head.headers["content-type"]).toMatch(/^text\/css\b/);
+    expect(head.body).toBe("");
+    for (const path of [mount + "-other/assets/theme.css", mount + "/assets/missing.css",
+      mount + "/../package.json", mount + "/%2e%2e%2fpackage.json", mount + "/..%5cpackage.json"]) {
+      const reply = await send("GET", path);
+      expect(reply.status).toBe(404);
+      expect(reply.body).not.toContain(privateMarker);
+    }
   });
 
   it("STATIC_WEB_DIR 支持 GET、HEAD 和分享页回退，并限制静态文件根目录", async () => {

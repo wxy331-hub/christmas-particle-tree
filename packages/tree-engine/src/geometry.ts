@@ -38,7 +38,6 @@ function sampleGaussian(rng: () => number): number {
 
 /**
  * Conical envelope radius at normalized height u in [0, 1].
- * Uses gentle flared skirt (1 - u)^1.06 while strictly decreasing toward 0 at apex.
  */
 export function coneRadiusAt(u: number): number {
   const clamped = Math.min(1, Math.max(0, u));
@@ -59,10 +58,6 @@ export interface SpiralPointSample {
   nz: number;
 }
 
-/**
- * Computes exact spiral centerline point for u in [0, 1].
- * At u = 1, radius converges cleanly to 0 right into the topper star stem/center.
- */
 export function evaluateRibbonCenterline(
   u: number,
   thetaOffset = 0
@@ -89,10 +84,6 @@ export function evaluateRibbonCenterline(
   };
 }
 
-/**
- * Builds an arc-length lookup table so ribbon particles distribute evenly along
- * physical ribbon length rather than bunching near the narrow cone apex.
- */
 export function buildEqualArcLengthUTable(steps = 1024): Float32Array {
   const cumulative = new Float32Array(steps + 1);
   let prev = evaluateRibbonCenterline(0);
@@ -125,10 +116,6 @@ export function buildEqualArcLengthUTable(steps = 1024): Float32Array {
   return uByArc;
 }
 
-/**
- * Computes progressive visibility mask m_i = smoothstep(t_i, t_i + w, progress)
- * matching GPU shader math so unit tests and CPU checks stay identical.
- */
 export function computeProgressiveMask(
   orderU: number,
   progress: number,
@@ -145,6 +132,99 @@ export function computeProgressiveMask(
   const t1 = t0 + featherWidth;
   const x = Math.min(1, Math.max(0, (p - t0) / Math.max(1e-5, t1 - t0)));
   return x * x * (3 - 2 * x);
+}
+
+/**
+ * Evaluates the exact reversible 6-bouquet scatter trajectory:
+ * P_i(s) = (1 - u_i) * T_i + u_i * B_i + 4 * u_i * (1 - u_i) * A_i
+ * where u_i = smoothstep(delay_i, 1, s), guaranteeing P_i(0) === T_i identically.
+ */
+export function evaluateScatterPosition(
+  anchor: readonly [number, number, number],
+  target: readonly [number, number, number],
+  arc: readonly [number, number, number],
+  delay: number,
+  scatterProgress: number,
+  horizontalScale = 1
+): [number, number, number] {
+  const s = Math.min(1, Math.max(0, scatterProgress));
+  if (s <= 0) {
+    return [anchor[0], anchor[1], anchor[2]];
+  }
+  const d = Math.min(0.45, Math.max(0, delay));
+  const raw = Math.min(1, Math.max(0, (s - d) / Math.max(1e-5, 1 - d)));
+  const u = raw * raw * (3 - 2 * raw);
+  const parabola = 4 * u * (1 - u);
+
+  const bx = target[0] * horizontalScale;
+  const by = target[1];
+  const bz = target[2] * horizontalScale;
+
+  return [
+    (1 - u) * anchor[0] + u * bx + parabola * arc[0] * horizontalScale,
+    (1 - u) * anchor[1] + u * by + parabola * arc[1],
+    (1 - u) * anchor[2] + u * bz + parabola * arc[2] * horizontalScale,
+  ];
+}
+
+function attachPetalScatterAttributes(
+  geometry: THREE.BufferGeometry,
+  positions: Float32Array,
+  orderHints: Float32Array,
+  seed: number,
+  isGroundLayer = false
+): void {
+  const count = positions.length / 3;
+  const rng = createSeededRng(seed);
+  const targets = new Float32Array(count * 3);
+  const arcs = new Float32Array(count * 3);
+  const delays = new Float32Array(count);
+
+  const bouquetCount = 6;
+  for (let i = 0; i < count; i++) {
+    const ax = positions[i * 3] ?? 0;
+    const ay = positions[i * 3 + 1] ?? 0;
+    const az = positions[i * 3 + 2] ?? 0;
+    const h = orderHints[i] ?? 0.5;
+
+    const baseAngle = Math.atan2(az, ax);
+    const petalIndex = i % bouquetCount;
+    const petalCenterAngle = (petalIndex / bouquetCount) * TWO_PI + 0.24;
+    const mixedAngle =
+      baseAngle * 0.35 +
+      petalCenterAngle * 0.65 +
+      (rng() - 0.5) * 0.55;
+
+    // Leave central stage (radius < 3.0) open so the 5 showcase scenes stay crisp
+    const ringRadius = isGroundLayer
+      ? 3.8 + rng() * 3.8
+      : 3.3 + rng() * 3.9;
+    const targetY = isGroundLayer
+      ? 0.35 + rng() * 4.8
+      : 0.9 + h * 3.6 + (rng() - 0.35) * 2.1;
+
+    targets[i * 3] = Math.cos(mixedAngle) * ringRadius;
+    targets[i * 3 + 1] = targetY;
+    targets[i * 3 + 2] = Math.sin(mixedAngle) * ringRadius * 0.88;
+
+    const tangentAngle = mixedAngle + Math.PI * 0.5;
+    const tangentMag = 0.55 + rng() * 0.95;
+    const upwardLift = isGroundLayer
+      ? 1.15 + rng() * 1.45
+      : 1.35 + (1 - h * 0.35) * 1.3 + rng() * 0.85;
+
+    arcs[i * 3] = Math.cos(tangentAngle) * tangentMag;
+    arcs[i * 3 + 1] = upwardLift;
+    arcs[i * 3 + 2] = Math.sin(tangentAngle) * tangentMag;
+
+    // Crown lifts slightly earlier than lower skirt for natural blossom unfurling
+    const crownFirst = isGroundLayer ? 0.12 + h * 0.12 : (1 - h) * 0.16;
+    delays[i] = Math.min(0.28, Math.max(0, crownFirst + (petalIndex % 3) * 0.03 + rng() * 0.05));
+  }
+
+  geometry.setAttribute("aScatterTarget", new THREE.BufferAttribute(targets, 3));
+  geometry.setAttribute("aScatterArc", new THREE.BufferAttribute(arcs, 3));
+  geometry.setAttribute("aScatterDelay", new THREE.BufferAttribute(delays, 1));
 }
 
 export function generateFoliageGeometry(
@@ -168,7 +248,7 @@ export function generateFoliageGeometry(
   const temp = new THREE.Color();
 
   for (let i = 0; i < count; i++) {
-    const isSurface = i % 3 !== 0; // 2/3 surface shell, 1/3 interior volume
+    const isSurface = i % 3 !== 0;
     const uRand = (i + rng()) / count;
     const u = isSurface
       ? 1 - Math.sqrt(1 - uRand)
@@ -221,6 +301,7 @@ export function generateFoliageGeometry(
   geometry.setAttribute("aBokeh", new THREE.BufferAttribute(bokeh, 1));
   geometry.setAttribute("aHeightU", new THREE.BufferAttribute(heightU, 1));
   geometry.setAttribute("aNormalXZ", new THREE.BufferAttribute(normalsXZ, 2));
+  attachPetalScatterAttributes(geometry, positions, heightU, seed ^ 0x31415926, false);
   return geometry;
 }
 
@@ -296,6 +377,7 @@ export function generateRibbonGeometry(
   geometry.setAttribute("aRibbonU", new THREE.BufferAttribute(uValues, 1));
   geometry.setAttribute("aRibbonArc", new THREE.BufferAttribute(arcValues, 1));
   geometry.setAttribute("aNormalXZ", new THREE.BufferAttribute(normalsXZ, 2));
+  attachPetalScatterAttributes(geometry, positions, uValues, seed ^ 0x27182818, false);
   return geometry;
 }
 
@@ -390,6 +472,121 @@ export function generateVortexGeometry(
   geometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
   geometry.setAttribute("aFreq", new THREE.BufferAttribute(freqs, 1));
   geometry.setAttribute("aRingOrder", new THREE.BufferAttribute(ringOrder, 1));
+  attachPetalScatterAttributes(geometry, positions, ringOrder, seed ^ 0x16180339, true);
+  return geometry;
+}
+
+/**
+ * Generates quiet twinkling far-field stars (separated from foreground crystal snow).
+ */
+export function generateStarfieldGeometry(
+  starfieldCount: number,
+  preset: TreeThemePreset,
+  seed: number
+): THREE.BufferGeometry {
+  const rng = createSeededRng(seed ^ 0x51a7f1e1);
+  const positions = new Float32Array(starfieldCount * 3);
+  const colors = new Float32Array(starfieldCount * 3);
+  const sizes = new Float32Array(starfieldCount);
+  const phases = new Float32Array(starfieldCount);
+
+  const c0 = new THREE.Color(preset.snowPalette[0]);
+  const c1 = new THREE.Color(preset.snowPalette[1]);
+  const temp = new THREE.Color();
+
+  for (let i = 0; i < starfieldCount; i++) {
+    positions[i * 3] = (rng() - 0.5) * 32;
+    positions[i * 3 + 1] = -2.2 + rng() * 15.5;
+    positions[i * 3 + 2] = -5.5 - rng() * 15.0;
+    sizes[i] = 2.2 + rng() * 3.4;
+    phases[i] = rng() * TWO_PI;
+
+    temp.copy(rng() < 0.72 ? c0 : c1);
+    colors[i * 3] = temp.r;
+    colors[i * 3 + 1] = temp.g;
+    colors[i * 3 + 2] = temp.b;
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("aColor", new THREE.BufferAttribute(colors, 3));
+  geometry.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+  geometry.setAttribute("aPhase", new THREE.BufferAttribute(phases, 1));
+  return geometry;
+}
+
+/**
+ * Generates instanced camera-facing quad geometry for hexagonal dendritic crystal snowflakes.
+ */
+export function generateCrystalSnowflakeGeometry(
+  snowCount: number,
+  preset: TreeThemePreset,
+  seed: number
+): THREE.InstancedBufferGeometry {
+  const rng = createSeededRng(seed ^ 0x27d4eb2d);
+  const baseQuad = new THREE.PlaneGeometry(1, 1);
+  const geometry = new THREE.InstancedBufferGeometry();
+  geometry.index = baseQuad.index;
+  geometry.setAttribute("position", baseQuad.getAttribute("position")!);
+  geometry.setAttribute("uv", baseQuad.getAttribute("uv")!);
+  geometry.instanceCount = snowCount;
+
+  const origins = new Float32Array(snowCount * 3);
+  // [fallSeed, swayAmp, worldSize, spinSpeed]
+  const params = new Float32Array(snowCount * 4);
+  const phases = new Float32Array(snowCount);
+  const colors = new Float32Array(snowCount * 3);
+
+  const c0 = new THREE.Color(preset.snowPalette[0]);
+  const c1 = new THREE.Color(preset.snowPalette[1]);
+  const icyWhite = new THREE.Color("#F8FDFF");
+  const temp = new THREE.Color();
+
+  for (let i = 0; i < snowCount; i++) {
+    const isNearFlake = i < Math.ceil(snowCount * 0.34);
+    origins[i * 3] = (rng() - 0.5) * (isNearFlake ? 13.5 : 19.5);
+    origins[i * 3 + 1] = rng();
+    origins[i * 3 + 2] = isNearFlake
+      ? 1.5 + rng() * 5.8
+      : -4.5 + rng() * 7.5;
+
+    const fallSeed = origins[i * 3 + 1] ?? 0;
+    const swayAmp = 0.16 + rng() * 0.36;
+    const worldSize = isNearFlake
+      ? 0.24 + rng() * 0.16
+      : 0.13 + rng() * 0.12;
+    const spinDir = rng() < 0.5 ? -1 : 1;
+    const spinSpeed = spinDir * (0.35 + rng() * 0.95);
+
+    params[i * 4] = fallSeed;
+    params[i * 4 + 1] = swayAmp;
+    params[i * 4 + 2] = worldSize;
+    params[i * 4 + 3] = spinSpeed;
+
+    phases[i] = rng() * TWO_PI;
+    temp.copy(rng() < 0.65 ? icyWhite : rng() < 0.5 ? c0 : c1);
+    colors[i * 3] = temp.r;
+    colors[i * 3 + 1] = temp.g;
+    colors[i * 3 + 2] = temp.b;
+  }
+
+  geometry.setAttribute(
+    "aSnowOrigin",
+    new THREE.InstancedBufferAttribute(origins, 3)
+  );
+  geometry.setAttribute(
+    "aSnowParams",
+    new THREE.InstancedBufferAttribute(params, 4)
+  );
+  geometry.setAttribute(
+    "aSnowPhase",
+    new THREE.InstancedBufferAttribute(phases, 1)
+  );
+  geometry.setAttribute(
+    "aSnowColor",
+    new THREE.InstancedBufferAttribute(colors, 3)
+  );
+  baseQuad.dispose();
   return geometry;
 }
 
@@ -421,15 +618,11 @@ export function generateSnowAndStarsGeometry(
       positions[i * 3 + 2] = (rng() - 0.5) * 14;
       fallProgress[i] = positions[i * 3 + 1] ?? 0;
       swayAmp[i] = 0.14 + rng() * 0.34;
-      const isForegroundBokeh = rng() < 0.22;
-      sizes[i] = isForegroundBokeh ? 14 + rng() * 10 : 5.5 + rng() * 5.5;
+      sizes[i] = 6.5 + rng() * 8.5;
     } else {
-      const x = (rng() - 0.5) * 28;
-      const y = -2.5 + rng() * 14.5;
-      const z = -4 - rng() * 14;
-      positions[i * 3] = x;
-      positions[i * 3 + 1] = y;
-      positions[i * 3 + 2] = z;
+      positions[i * 3] = (rng() - 0.5) * 28;
+      positions[i * 3 + 1] = -2.5 + rng() * 14.5;
+      positions[i * 3 + 2] = -4 - rng() * 14;
       fallProgress[i] = -1;
       swayAmp[i] = 0;
       sizes[i] = 2.4 + rng() * 3.8;

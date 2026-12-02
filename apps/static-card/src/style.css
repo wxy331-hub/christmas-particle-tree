@@ -1,10 +1,10 @@
 @import "@fontsource/great-vibes/latin-400.css";
 
 :root {
-  --bg-cosmos: #020105;
+  --bg-cosmos: #132342;
   --ink-blossom: #fff2f7;
   --glow-primary: rgba(242, 155, 194, 0.54);
-  --glow-secondary: rgba(242, 155, 194, 0.24);
+  --glow-secondary: rgba(60, 232, 197, 0.24);
 }
 
 *,

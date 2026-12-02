@@ -11,6 +11,7 @@ const app = createAppServer({
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   staticWebDir: process.env.STATIC_WEB_DIR,
   corsOrigin: process.env.CORS_ORIGIN,
+  publicShareOrigin: process.env.PUBLIC_SHARE_ORIGIN,
 });
 
 function stop() {

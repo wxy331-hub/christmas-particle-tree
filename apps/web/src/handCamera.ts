@@ -34,11 +34,30 @@ interface VisionHandLandmarker {
   detectForVideo: (
     video: HTMLVideoElement,
     timestampMs: number
-  ) => { landmarks?: Landmark2D[][] };
+  ) => {
+    landmarks?: Landmark2D[][];
+    handednesses?: Array<Array<{ categoryName?: string }>>;
+  };
   close: () => void;
 }
 
 let cachedLandmarkerPromise: Promise<VisionHandLandmarker> | null = null;
+
+export function resolveMediaPipeAssetUrls(
+  baseEnvUrl: string = import.meta.env.BASE_URL,
+  docBaseUri: string = document.baseURI
+): { wasmBaseUrl: string; modelUrl: string } {
+  const normalizedBase = baseEnvUrl.endsWith("/")
+    ? baseEnvUrl
+    : `${baseEnvUrl}/`;
+  const appBase = new URL(normalizedBase, docBaseUri);
+  return {
+    wasmBaseUrl: new URL("mediapipe/wasm", appBase)
+      .toString()
+      .replace(/\/+$/, ""),
+    modelUrl: new URL("mediapipe/hand_landmarker.task", appBase).toString(),
+  };
+}
 
 async function loadLocalHandLandmarker(): Promise<VisionHandLandmarker> {
   if (cachedLandmarkerPromise) return cachedLandmarkerPromise;
@@ -46,12 +65,7 @@ async function loadLocalHandLandmarker(): Promise<VisionHandLandmarker> {
   cachedLandmarkerPromise = (async () => {
     try {
       const vision = await import("@mediapipe/tasks-vision");
-      const wasmBaseUrl = new URL("/mediapipe/wasm", window.location.origin)
-        .toString();
-      const modelUrl = new URL(
-        "/mediapipe/hand_landmarker.task",
-        window.location.origin
-      ).toString();
+      const { wasmBaseUrl, modelUrl } = resolveMediaPipeAssetUrls();
 
       const fileset = await vision.FilesetResolver.forVisionTasks(wasmBaseUrl);
       try {
@@ -376,11 +390,13 @@ export class HandCameraController {
       if (this.sessionId !== expectedSession) return;
 
       const hand = detection.landmarks?.[0];
+      const handedness = detection.handednesses?.[0]?.[0]?.categoryName;
       const metrics = hand
         ? analyzeHandLandmarks(
             hand,
             this.videoEl.videoWidth,
-            this.videoEl.videoHeight
+            this.videoEl.videoHeight,
+            handedness
           )
         : null;
 

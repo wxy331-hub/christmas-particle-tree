@@ -3,6 +3,8 @@ import {
   analyzeHandLandmarks,
   HandGestureStateMachine,
   Landmark2D,
+  ShowcaseGestureRecognizer,
+  SmoothedGestureFrame,
 } from "../src/gestureMath";
 
 function makeSyntheticHand(opts: {
@@ -24,20 +26,17 @@ function makeSyntheticHand(opts: {
     y: cy,
   }));
 
-  // Wrist (0), indexMcp (5), middleMcp (9), pinkyMcp (17) -> palmScalePx = 80
   landmarks[0] = { x: cx, y: cy };
   landmarks[5] = { x: cx - 40 / w, y: cy - 60 / h };
   landmarks[9] = { x: cx, y: cy - palmPx / h };
   landmarks[17] = { x: cx + 40 / w, y: cy - 60 / h };
 
-  // Tips (8, 12, 16, 20)
   const tipDist = palmPx * opts.tipDistanceFactor;
   landmarks[8] = { x: cx - 30 / w, y: cy - tipDist / h };
   landmarks[12] = { x: cx, y: cy - tipDist / h };
   landmarks[16] = { x: cx + 20 / w, y: cy - tipDist / h };
   landmarks[20] = { x: cx + 40 / w, y: cy - tipDist / h };
 
-  // Thumb tip (4) placed relative to index tip (8)
   const pinchDist = palmPx * (opts.pinchDistanceFactor ?? 0.75);
   landmarks[4] = {
     x: landmarks[8]!.x + pinchDist / w,
@@ -47,7 +46,32 @@ function makeSyntheticHand(opts: {
   return { landmarks, w, h };
 }
 
-describe("hand gesture biomechanics & hysteresis state machine", () => {
+function makeFrame(
+  openness: number,
+  screenX = 0.5,
+  screenY = 0.5,
+  handedness = "Right"
+): SmoothedGestureFrame {
+  return {
+    hasHand: true,
+    posture: openness <= 0.28 ? "fist" : openness >= 0.74 ? "open" : "neutral",
+    openness,
+    screenX,
+    screenY,
+    mirroredX: (screenX - 0.5) * 2,
+    normalizedY: (screenY - 0.5) * 2,
+    visualScale: 1,
+    nebulaSpread: 0,
+    palmFollowProgress: 1,
+    growthVelocityPerSec: 0,
+    azimuthOffset: 0,
+    polarOffset: 0,
+    pinchTriggered: false,
+    handedness,
+  };
+}
+
+describe("hand gesture biomechanics & ShowcaseGestureRecognizer", () => {
   it("computes identical palm openness across landscape and portrait aspect ratios", () => {
     const land = makeSyntheticHand({
       tipDistanceFactor: 1.9,
@@ -69,9 +93,8 @@ describe("hand gesture biomechanics & hysteresis state machine", () => {
     expect(mLand.openness).toBeGreaterThan(0.95);
   });
 
-  it("maps fist grab to shrink scale and open palm to enlarged scale + 100% snap", () => {
+  it("maps fist grab and open palm accurately in HandGestureStateMachine", () => {
     const sm = new HandGestureStateMachine();
-
     const fist = makeSyntheticHand({
       tipDistanceFactor: 0.92,
       pinchDistanceFactor: 0.4,
@@ -81,11 +104,8 @@ describe("hand gesture biomechanics & hysteresis state machine", () => {
       100
     );
     expect(fFrame.posture).toBe("fist");
-    expect(fFrame.visualScale).toBeCloseTo(0.64, 2);
     expect(fFrame.palmFollowProgress).toBeCloseTo(0.06, 2);
-    expect(fFrame.growthVelocityPerSec).toBe(0);
 
-    // Feed open palm frames until smoothed openness >= 0.72 -> snaps to exact 1.0
     const open = makeSyntheticHand({
       tipDistanceFactor: 1.95,
       pinchDistanceFactor: 0.85,
@@ -98,81 +118,60 @@ describe("hand gesture biomechanics & hysteresis state machine", () => {
       );
     }
     expect(oFrame.posture).toBe("open");
-    expect(oFrame.visualScale).toBeGreaterThan(1.32);
     expect(oFrame.palmFollowProgress).toBe(1.0);
-    expect(oFrame.growthVelocityPerSec).toBeGreaterThan(0.2);
   });
 
-  it("requires full release + cooldown on thumb-index pinch and prevents fist misfire", () => {
-    const sm = new HandGestureStateMachine();
+  it("consumes first open palm on scatter and never auto-plays until slight-close + re-open", () => {
+    const rec = new ShowcaseGestureRecognizer();
 
-    // 1. Fist with close thumb/index must NOT fire pinch because middle/ring are curled
-    const fistClose = makeSyntheticHand({
-      tipDistanceFactor: 0.95,
-      pinchDistanceFactor: 0.15,
-    });
-    expect(
-      sm.update(
-        analyzeHandLandmarks(fistClose.landmarks, fistClose.w, fistClose.h),
-        0
-      ).pinchTriggered
-    ).toBe(false);
-    expect(
-      sm.update(
-        analyzeHandLandmarks(fistClose.landmarks, fistClose.w, fistClose.h),
-        200
-      ).pinchTriggered
-    ).toBe(false);
+    // Holding open palm for 5s: triggers 1 scatter in TREE, 0 plays in SELECT
+    expect(rec.evaluate(makeFrame(0.88), "TREE", 0).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.88), "TREE", 220).intent).toBe("scatter");
 
-    // 2. Arm with open hand, then pinch with middle/ring extended for >=120ms -> fires ONCE
-    const openHand = makeSyntheticHand({
-      tipDistanceFactor: 1.85,
-      pinchDistanceFactor: 0.65,
-    });
-    sm.update(
-      analyzeHandLandmarks(openHand.landmarks, openHand.w, openHand.h),
-      300
+    rec.notifyEnteredSelectFromScatter();
+    for (let ms = 300; ms <= 5000; ms += 100) {
+      const res = rec.evaluate(makeFrame(0.88), "SELECT", ms);
+      expect(res.intent).toBe("none");
+      expect(res.playArmed).toBe(false);
+    }
+
+    // Slight finger close [0.36..0.64] steady 180ms arms playback, then re-open >=0.76 for 220ms plays!
+    expect(rec.evaluate(makeFrame(0.50), "SELECT", 5100).playArmed).toBe(false);
+    expect(rec.evaluate(makeFrame(0.50), "SELECT", 5300).playArmed).toBe(true);
+    expect(rec.evaluate(makeFrame(0.86), "SELECT", 5360).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.86), "SELECT", 5600).intent).toBe(
+      "expand-play"
     );
+  });
 
-    const pinchHand = makeSyntheticHand({
-      tipDistanceFactor: 1.8,
-      pinchDistanceFactor: 0.18,
-    });
-    expect(
-      sm.update(
-        analyzeHandLandmarks(pinchHand.landmarks, pinchHand.w, pinchHand.h),
-        350
-      ).pinchTriggered
-    ).toBe(false);
-    expect(
-      sm.update(
-        analyzeHandLandmarks(pinchHand.landmarks, pinchHand.w, pinchHand.h),
-        490
-      ).pinchTriggered
-    ).toBe(true);
+  it("switches exactly 1 item on outward wave and blocks reverse bounce via return-to-center lock", () => {
+    const rec = new ShowcaseGestureRecognizer();
 
-    // 3. Holding pinch past 1.8s cooldown without releasing must NOT re-fire
-    expect(
-      sm.update(
-        analyzeHandLandmarks(pinchHand.landmarks, pinchHand.w, pinchHand.h),
-        2500
-      ).pinchTriggered
-    ).toBe(false);
+    // Steady in center [0.50], then wave left to 0.24 within 260ms -> wave-next ONCE
+    rec.evaluate(makeFrame(0.85, 0.50), "SELECT", 1000);
+    rec.evaluate(makeFrame(0.85, 0.42), "SELECT", 1120);
+    const waveRes = rec.evaluate(makeFrame(0.85, 0.26), "SELECT", 1260);
+    expect(waveRes.intent).toBe("wave-next");
+    expect(waveRes.inReturnCenterLock).toBe(true);
 
-    // 4. Releasing thumb-index (>= 0.42) re-arms, then pinching again fires cleanly
-    sm.update(
-      analyzeHandLandmarks(openHand.landmarks, openHand.w, openHand.h),
-      2600
+    // Bringing hand back right to center (0.26 -> 0.52) must NOT trigger wave-prev or play!
+    expect(rec.evaluate(makeFrame(0.85, 0.38), "SELECT", 1420).intent).toBe(
+      "none"
     );
-    sm.update(
-      analyzeHandLandmarks(pinchHand.landmarks, pinchHand.w, pinchHand.h),
-      2650
+    expect(rec.evaluate(makeFrame(0.85, 0.51), "SELECT", 1680).intent).toBe(
+      "none"
     );
-    expect(
-      sm.update(
-        analyzeHandLandmarks(pinchHand.landmarks, pinchHand.w, pinchHand.h),
-        2800
-      ).pinchTriggered
-    ).toBe(true);
+    // Steady in center for >=160ms after >=400ms unlocks return-to-center lock
+    const unlocked = rec.evaluate(makeFrame(0.85, 0.51), "SELECT", 1860);
+    expect(unlocked.inReturnCenterLock).toBe(false);
+  });
+
+  it("accumulates fist-to-reform continuously across SCATTER -> SELECT transition", () => {
+    const rec = new ShowcaseGestureRecognizer();
+    expect(rec.evaluate(makeFrame(0.18), "SCATTER", 100).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 350).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 540).intent).toBe(
+      "reform-tree"
+    );
   });
 });

@@ -9,7 +9,7 @@ const tokenPattern = /^[A-Za-z0-9_-]{8,64}$/;
 const textRules = {
   headline: { label: "画面主标题", limit: 36, fallback: "Merry Christmas" },
   recipient: { label: "收件人称呼", limit: 24, fallback: undefined },
-  message: { label: "祝福内容", limit: 120, fallback: undefined },
+  message: { label: "祝福内容", limit: 160, fallback: undefined },
   sender: { label: "署名", limit: 24, fallback: "" },
 } as const;
 

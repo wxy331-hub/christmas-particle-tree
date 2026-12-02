@@ -2,23 +2,41 @@ import "./style.css";
 import {
   createScene,
   createThemePosterDataUrl,
+  getShowcaseSceneMeta,
   isPresetId,
   PresetId,
+  SHOWCASE_SCENES,
+  ShowcaseSceneId,
   TREE_PRESETS,
   TreeSceneController,
 } from "@christmas/tree-engine";
 import {
   ApiClientError,
   createWishCard,
+  fetchShareConfig,
   fetchWishCard,
   sparkWishCard,
   WishCardRecord,
 } from "./api";
 import { MusicBoxPlayer } from "./audio";
+import { FiveSceneExperienceMachine } from "./experienceMachine";
+import {
+  ShowcaseGestureRecognizer,
+  ShowcaseStagePhase,
+} from "./gestureMath";
 import { HandCameraController } from "./handCamera";
+import {
+  buildValidatedShareCardUrl,
+  decodeShareCardHash,
+  generateShareCardId,
+  getCollectedScenes,
+  markSceneCollected,
+  normalizePublicShareOrigin,
+} from "./shareCardCodec";
 import {
   CardDraftInput,
   CardRevealMode,
+  countGraphemes,
   getOrCreateClientToken,
   isRevealMode,
   isValidSlug,
@@ -84,6 +102,7 @@ const cameraStatusTextEl = document.querySelector<HTMLElement>("#camera-status-t
 // Dock & Restore
 const controlDockEl = document.querySelector<HTMLElement>("#control-dock")!;
 const btnOpenCustomize = document.querySelector<HTMLButtonElement>("#btn-open-customize")!;
+const btnOpenShowcase = document.querySelector<HTMLButtonElement>("#btn-open-showcase")!;
 const btnOpenGesture = document.querySelector<HTMLButtonElement>("#btn-open-gesture")!;
 const btnOpenGrowth = document.querySelector<HTMLButtonElement>("#btn-open-growth")!;
 const btnMusicBox = document.querySelector<HTMLButtonElement>("#btn-music-box")!;
@@ -91,6 +110,27 @@ const btnMotionToggle = document.querySelector<HTMLButtonElement>("#btn-motion-t
 const btnResetView = document.querySelector<HTMLButtonElement>("#btn-reset-view")!;
 const btnHideUi = document.querySelector<HTMLButtonElement>("#btn-hide-ui")!;
 const btnShowUi = document.querySelector<HTMLButtonElement>("#btn-show-ui")!;
+
+// Five-Scene Showcase HUD
+const showcaseHudEl = document.querySelector<HTMLElement>("#showcase-hud")!;
+const showcaseTitleCardEl = document.querySelector<HTMLElement>("#showcase-title-card")!;
+const showcaseSceneIndexEl = document.querySelector<HTMLElement>("#showcase-scene-index")!;
+const showcaseSceneTitleEl = document.querySelector<HTMLElement>("#showcase-scene-title")!;
+const showcaseSceneSubtitleEl = document.querySelector<HTMLElement>("#showcase-scene-subtitle")!;
+const showcaseSelectRowEl = document.querySelector<HTMLElement>("#showcase-select-row")!;
+const galleryDockEl = document.querySelector<HTMLElement>("#gallery-dock")!;
+const btnScenePrev = document.querySelector<HTMLButtonElement>("#btn-scene-prev")!;
+const btnSceneNext = document.querySelector<HTMLButtonElement>("#btn-scene-next")!;
+const showcaseSelectActionsEl = document.querySelector<HTMLElement>("#showcase-select-actions")!;
+const btnScenePlay = document.querySelector<HTMLButtonElement>("#btn-scene-play")!;
+const btnReformTree = document.querySelector<HTMLButtonElement>("#btn-reform-tree")!;
+const showcasePlayCapsuleEl = document.querySelector<HTMLElement>("#showcase-play-capsule")!;
+const playCapsuleTitleEl = document.querySelector<HTMLElement>("#play-capsule-title")!;
+const playCapsuleProgressEl = document.querySelector<HTMLProgressElement>("#play-capsule-progress")!;
+const btnBackToSelect = document.querySelector<HTMLButtonElement>("#btn-back-to-select")!;
+const btnPlayReform = document.querySelector<HTMLButtonElement>("#btn-play-reform")!;
+const gestureHintBarEl = document.querySelector<HTMLElement>("#gesture-hint-bar")!;
+const toastRegionEl = document.querySelector<HTMLElement>("#toast-region")!;
 
 // Dialog & Form
 const dialogEl = document.querySelector<HTMLDialogElement>("#customize-dialog")!;
@@ -116,7 +156,10 @@ const countMessageEl = document.querySelector<HTMLElement>("#count-message")!;
 const countSenderEl = document.querySelector<HTMLElement>("#count-sender")!;
 
 const outputShareUrlEl = document.querySelector<HTMLInputElement>("#output-share-url")!;
+const shareLocalWarningEl = document.querySelector<HTMLElement>("#share-local-warning")!;
+const btnShareCard = document.querySelector<HTMLButtonElement>("#btn-share-card")!;
 const btnCopyUrl = document.querySelector<HTMLButtonElement>("#btn-copy-url")!;
+const copyStatusBubbleEl = document.querySelector<HTMLElement>("#copy-status-bubble")!;
 const copyFeedbackEl = document.querySelector<HTMLElement>("#copy-feedback")!;
 const btnPreviewRecipient = document.querySelector<HTMLButtonElement>("#btn-preview-recipient")!;
 const btnContinueEdit = document.querySelector<HTMLButtonElement>("#btn-continue-edit")!;
@@ -124,19 +167,42 @@ const btnCreateAnother = document.querySelector<HTMLButtonElement>("#btn-create-
 
 const liveAnnouncerEl = document.querySelector<HTMLElement>("#live-announcer")!;
 
-// --- Accessibility Live Announcer (only discrete events, never spammed per frame) ---
+// --- Accessibility Live Announcer & Toast ---
 let announceTimer: number | undefined;
+let lastAnnouncedText = "";
 function announcePolite(message: string, delayMs = 120): void {
   window.clearTimeout(announceTimer);
   liveAnnouncerEl.textContent = "";
+  let out = message;
+  if (out === lastAnnouncedText) out += "\u00A0";
+  lastAnnouncedText = out;
   announceTimer = window.setTimeout(() => {
-    liveAnnouncerEl.textContent = message;
+    liveAnnouncerEl.textContent = out;
   }, delayMs);
 }
 
+let toastTimer: number | undefined;
+let pendingToastWhileDialogOpen: string | null = null;
+function showCollectionToast(message: string): void {
+  if (dialogEl.open) {
+    pendingToastWhileDialogOpen = message;
+    return;
+  }
+  window.clearTimeout(toastTimer);
+  toastRegionEl.textContent = "";
+  const pill = document.createElement("div");
+  pill.className = "toast-pill";
+  pill.textContent = message;
+  toastRegionEl.append(pill);
+
+  toastTimer = window.setTimeout(() => {
+    pill.remove();
+  }, 2400);
+}
+
 // --- Storage Helpers ---
-const DRAFT_STORAGE_KEY = "christmas_tree_draft_v2";
-const GENERATED_CARD_STORAGE_KEY = "christmas_tree_generated_v2";
+const DRAFT_STORAGE_KEY = "christmas_tree_draft_v3";
+const GENERATED_CARD_STORAGE_KEY = "christmas_tree_generated_v3";
 const UNSEALED_SLUGS_KEY = "christmas_tree_unsealed_slugs_v1";
 
 function hasPersistedUnseal(slug: string): boolean {
@@ -154,7 +220,9 @@ function persistUnseal(slug: string): void {
   try {
     const raw = window.localStorage.getItem(UNSEALED_SLUGS_KEY);
     const arr = raw ? (JSON.parse(raw) as unknown) : [];
-    const list = Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
+    const list = Array.isArray(arr)
+      ? arr.filter((x) => typeof x === "string")
+      : [];
     if (!list.includes(slug)) {
       list.push(slug);
       window.localStorage.setItem(
@@ -163,7 +231,7 @@ function persistUnseal(slug: string): void {
       );
     }
   } catch {
-    // Ignore private-mode storage restriction
+    // Ignore storage restriction
   }
 }
 
@@ -175,7 +243,11 @@ let memoryDraft: CardDraftInput = {
   message: "",
   sender: "",
 };
-let lastGeneratedResult: { card: WishCardRecord; shareUrl: string } | null = null;
+let lastGeneratedResult: {
+  card: WishCardRecord;
+  shareUrl: string;
+  isPublicHttps: boolean;
+} | null = null;
 
 function loadSessionState(): void {
   try {
@@ -183,8 +255,12 @@ function loadSessionState(): void {
     if (savedDraft) {
       const parsed = JSON.parse(savedDraft) as Partial<CardDraftInput>;
       memoryDraft = {
-        presetId: isPresetId(parsed.presetId) ? parsed.presetId : "douyin-rose-gold",
-        revealMode: isRevealMode(parsed.revealMode) ? parsed.revealMode : "summon",
+        presetId: isPresetId(parsed.presetId)
+          ? parsed.presetId
+          : "douyin-rose-gold",
+        revealMode: isRevealMode(parsed.revealMode)
+          ? parsed.revealMode
+          : "summon",
         headline: typeof parsed.headline === "string" ? parsed.headline : "",
         recipient: typeof parsed.recipient === "string" ? parsed.recipient : "",
         message: typeof parsed.message === "string" ? parsed.message : "",
@@ -196,11 +272,13 @@ function loadSessionState(): void {
       const parsedGen = JSON.parse(savedGen) as {
         card?: WishCardRecord;
         shareUrl?: string;
+        isPublicHttps?: boolean;
       };
       if (parsedGen?.card?.slug && parsedGen.shareUrl) {
         lastGeneratedResult = {
           card: parsedGen.card,
           shareUrl: parsedGen.shareUrl,
+          isPublicHttps: Boolean(parsedGen.isPublicHttps),
         };
       }
     }
@@ -219,7 +297,7 @@ function saveDraftState(draft: CardDraftInput): void {
 }
 
 function saveGeneratedState(
-  result: { card: WishCardRecord; shareUrl: string } | null
+  result: { card: WishCardRecord; shareUrl: string; isPublicHttps: boolean } | null
 ): void {
   lastGeneratedResult = result;
   try {
@@ -239,12 +317,27 @@ function saveGeneratedState(
 
 loadSessionState();
 
-// --- Application View & Progress Ownership State ---
+// --- Configured Public Share Origin (Env or /api/share-config) ---
+let configuredPublicOrigin: string | null = normalizePublicShareOrigin(
+  import.meta.env.VITE_PUBLIC_SHARE_ORIGIN
+);
+
+void fetchShareConfig().then((cfg) => {
+  if (cfg?.publicShareOrigin) {
+    const clean = normalizePublicShareOrigin(cfg.publicShareOrigin);
+    if (clean) {
+      configuredPublicOrigin = clean;
+    }
+  }
+});
+
+// --- Application View & Experience State ---
 interface ViewState {
   mode: "home" | "recipient" | "error";
   presetId: PresetId;
   headline: string;
   card: WishCardRecord | null;
+  isStatelessCard: boolean;
   viewerHasSparked: boolean;
   wishCollapsed: boolean;
   cardUnsealed: boolean;
@@ -258,6 +351,7 @@ let underlyingView: ViewState = {
   presetId: "douyin-rose-gold",
   headline: "Merry Christmas",
   card: null,
+  isStatelessCard: false,
   viewerHasSparked: false,
   wishCollapsed: false,
   cardUnsealed: true,
@@ -272,9 +366,11 @@ let isReEditingAfterGenerate = false;
 let editingFromGeneratedSlug: string | null = null;
 let sparkCooldownUntilMs = 0;
 let isUiHidden = false;
+let isShareSheetOpen = false;
 let wishCollapsedBeforeHide = false;
 let stagePanelOpenBeforeHide = false;
 let webglDegraded = false;
+let triggerElementBeforeDialog: HTMLElement | null = null;
 
 // Progress ownership: "gesture" | "auto" | "manual"
 let progressOwner: "gesture" | "auto" | "manual" = "gesture";
@@ -283,7 +379,7 @@ let autoGrowActive = false;
 let autoGrowPausedMidway = false;
 let autoGrowRafId: number | null = null;
 let autoGrowLastMs: number | null = null;
-let completionCelebratedForRun = true; // Initially at 100%, arm when < 0.96
+let completionCelebratedForRun = true;
 
 const AUTO_GROW_DURATION_SEC = 5.6;
 
@@ -295,6 +391,265 @@ let userMotionOverride: boolean | null = null;
 function shouldPlayAnimation(): boolean {
   if (userMotionOverride !== null) return userMotionOverride;
   return !reducedMotionQuery.matches;
+}
+
+function getActiveCardCollectionKey(): string {
+  return activeView.card?.slug ?? "default-home";
+}
+
+// --- Five-Scene Gallery Slots & Experience State Machine ---
+const gallerySlotButtons = new Map<ShowcaseSceneId, HTMLButtonElement>();
+let currentGestureArmed = false;
+let currentGestureReturnLock = false;
+let lastGestureHintText = "";
+
+const gestureRecognizer = new ShowcaseGestureRecognizer();
+
+const experienceMachine = new FiveSceneExperienceMachine({
+  onPhaseChange: (nextPhase, prevPhase) => {
+    if (nextPhase === "SELECT" && prevPhase === "SCATTER") {
+      gestureRecognizer.notifyEnteredSelectFromScatter();
+    } else if (nextPhase === "TREE") {
+      gestureRecognizer.notifyReturnedToTree();
+    }
+    syncShowcaseHudUI();
+    syncGestureHintBar();
+  },
+  onSceneComplete: (sceneId) => {
+    const meta = getShowcaseSceneMeta(sceneId);
+    const { collected, newlyLit, completedAllFive } = markSceneCollected(
+      getActiveCardCollectionKey(),
+      sceneId
+    );
+    sceneController?.setCollectedScenes(collected);
+    syncCollectionIndicators(collected);
+    musicBox.playStarChimeIfActive();
+
+    if (completedAllFive) {
+      showCollectionToast("五境已集齐，回到圣诞树看星环");
+      announcePolite("五境已集齐，回到圣诞树可看五曜星环");
+    } else if (newlyLit) {
+      const msg = `已点亮《${meta.title}》 · ${collected.size}/5`;
+      showCollectionToast(msg);
+      announcePolite(msg);
+    } else {
+      const msg = `已重温《${meta.title}》`;
+      showCollectionToast(msg);
+      announcePolite(msg);
+    }
+  },
+});
+experienceMachine.setReducedMotion(reducedMotionQuery.matches);
+
+function buildGalleryDockSlots(): void {
+  galleryDockEl.textContent = "";
+  SHOWCASE_SCENES.forEach((meta, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.role = "tab";
+    btn.className = "gallery-slot";
+    btn.dataset["sceneId"] = meta.id;
+    btn.dataset["sceneIndex"] = String(idx);
+    btn.setAttribute("aria-selected", idx === 0 ? "true" : "false");
+    btn.tabIndex = idx === 0 ? 0 : -1;
+
+    const mark = document.createElement("span");
+    mark.className = "gallery-slot-mark";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = "✦";
+
+    const label = document.createElement("span");
+    label.textContent = meta.badgeLabel;
+
+    btn.append(mark, label);
+    btn.addEventListener("click", (e) => {
+      if (performance.now() < suppressClickUntilMs) {
+        e.preventDefault();
+        return;
+      }
+      if (experienceMachine.selectByIndex(idx)) {
+        syncShowcaseHudUI(true);
+      }
+    });
+    gallerySlotButtons.set(meta.id, btn);
+    galleryDockEl.append(btn);
+  });
+}
+buildGalleryDockSlots();
+
+function syncCollectionIndicators(
+  collected = getCollectedScenes(getActiveCardCollectionKey())
+): void {
+  const count = collected.size;
+  if (count >= SHOWCASE_SCENES.length) {
+    btnOpenShowcase.textContent = "进入五境 · 5/5 ✦";
+  } else if (count > 0) {
+    btnOpenShowcase.textContent = `进入五境 · ${count}/5`;
+  } else {
+    btnOpenShowcase.textContent = "进入五境";
+  }
+
+  SHOWCASE_SCENES.forEach((meta) => {
+    const slot = gallerySlotButtons.get(meta.id);
+    if (!slot) return;
+    const isLit = collected.has(meta.id);
+    slot.classList.toggle("is-collected", isLit);
+    slot.setAttribute(
+      "aria-label",
+      isLit ? `${meta.title}（已点亮）` : `${meta.title}（未点亮）`
+    );
+  });
+
+  const selectedId = experienceMachine.getSelectedSceneId();
+  btnScenePlay.textContent = collected.has(selectedId) ? "再看一次" : "播放";
+}
+
+function syncShowcaseHudUI(scrollTabIntoView = false): void {
+  const snap = experienceMachine.getSnapshot();
+  const phase = snap.phase;
+  const meta = getShowcaseSceneMeta(snap.selectedSceneId);
+  const collected = getCollectedScenes(getActiveCardCollectionKey());
+
+  const inShowcase = phase !== "TREE" && phase !== "REFORM";
+  stageEl.classList.toggle("is-showcase-open", inShowcase);
+  stageEl.classList.toggle(
+    "is-showcase-playing",
+    phase === "EXPAND" || phase === "PLAY"
+  );
+
+  btnOpenShowcase.hidden = phase !== "TREE" || webglDegraded;
+
+  if (!inShowcase || isUiHidden || webglDegraded) {
+    showcaseHudEl.hidden = true;
+    return;
+  }
+
+  showcaseHudEl.hidden = false;
+  showcaseSceneIndexEl.textContent = `0${meta.index + 1} / 05 · ${meta.durationSeconds}s`;
+  showcaseSceneTitleEl.textContent = meta.title;
+  showcaseSceneSubtitleEl.textContent = meta.subtitle;
+  showcaseTitleCardEl.classList.toggle(
+    "is-armed",
+    phase === "SELECT" && currentGestureArmed
+  );
+
+  // Update tab selection states
+  SHOWCASE_SCENES.forEach((item, idx) => {
+    const btn = gallerySlotButtons.get(item.id);
+    if (!btn) return;
+    const selected = idx === snap.selectedIndex;
+    btn.setAttribute("aria-selected", selected ? "true" : "false");
+    btn.tabIndex = selected ? 0 : -1;
+    if (selected && scrollTabIntoView) {
+      try {
+        btn.scrollIntoView({
+          block: "nearest",
+          inline: "nearest",
+          container: "nearest",
+        } as ScrollIntoViewOptions);
+      } catch {
+        btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  });
+
+  btnScenePlay.textContent = collected.has(snap.selectedSceneId)
+    ? "再看一次"
+    : "播放";
+
+  if (phase === "SCATTER") {
+    showcaseTitleCardEl.hidden = false;
+    showcaseSelectRowEl.hidden = false;
+    showcaseSelectActionsEl.hidden = true;
+    showcasePlayCapsuleEl.hidden = true;
+  } else if (phase === "SELECT") {
+    showcaseTitleCardEl.hidden = false;
+    showcaseSelectRowEl.hidden = false;
+    showcaseSelectActionsEl.hidden = false;
+    showcasePlayCapsuleEl.hidden = true;
+  } else if (phase === "COLLECT") {
+    // Keep gallery dock visible in COLLECT so badge flies to exact measured slot coordinates
+    showcaseTitleCardEl.hidden = true;
+    showcaseSelectRowEl.hidden = false;
+    showcaseSelectActionsEl.hidden = true;
+    showcasePlayCapsuleEl.hidden = true;
+  } else {
+    // EXPAND or PLAY
+    showcaseTitleCardEl.hidden = true;
+    showcaseSelectRowEl.hidden = true;
+    showcaseSelectActionsEl.hidden = true;
+    showcasePlayCapsuleEl.hidden = false;
+    const remSec = Math.max(
+      0,
+      Math.ceil(snap.playDurationSeconds - snap.playLocalSeconds)
+    );
+    playCapsuleTitleEl.textContent = `《${meta.title}》 · ${remSec}s`;
+    playCapsuleProgressEl.value =
+      snap.playDurationSeconds > 0
+        ? Math.min(1, snap.playLocalSeconds / snap.playDurationSeconds)
+        : 0;
+  }
+}
+
+function measureCollectSlotNdc(
+  sceneId: ShowcaseSceneId
+): [number, number] | undefined {
+  const slot = gallerySlotButtons.get(sceneId);
+  if (!slot || showcaseHudEl.hidden || showcaseSelectRowEl.hidden) {
+    return undefined;
+  }
+  const rect = slot.getBoundingClientRect();
+  const vw = Math.max(1, window.innerWidth);
+  const vh = Math.max(1, window.innerHeight);
+  if (rect.width <= 0 || rect.height <= 0) return undefined;
+  const cx = rect.left + rect.width * 0.5;
+  const cy = rect.top + rect.height * 0.5;
+  return [(cx / vw) * 2 - 1, -((cy / vh) * 2 - 1)];
+}
+
+function syncGestureHintBar(): void {
+  const camRunning = cameraController.getStatus() === "running";
+  if (!camRunning || isUiHidden || webglDegraded || dialogEl.open) {
+    gestureHintBarEl.hidden = true;
+    return;
+  }
+
+  const phase = experienceMachine.getPhase();
+  let text = "";
+  if (phase === "TREE") {
+    text = "张开手掌，进入五境";
+  } else if (phase === "SELECT") {
+    if (currentGestureReturnLock) {
+      text = "手移回中央，稍停一下";
+    } else if (currentGestureArmed) {
+      text = "张开手掌播放";
+    } else {
+      text = "挥手选作品 · 微收再张掌播放";
+    }
+  } else if (phase === "PLAY") {
+    text = "播完点亮图鉴 · 握拳可回树";
+  }
+
+  if (!text) {
+    gestureHintBarEl.hidden = true;
+    return;
+  }
+
+  gestureHintBarEl.hidden = false;
+  if (text !== lastGestureHintText) {
+    lastGestureHintText = text;
+    gestureHintBarEl.textContent = text;
+  }
+}
+
+function syncExperienceFrozenState(): void {
+  const shouldFreeze =
+    dialogEl.open ||
+    document.hidden ||
+    isShareSheetOpen ||
+    webglDegraded ||
+    userMotionOverride === false;
+  experienceMachine.setFrozen(shouldFreeze);
 }
 
 // --- Stage Readout & Progress Controller ---
@@ -370,6 +725,10 @@ function stopAutoGrow(markPaused = false): void {
 
 function startAutoGrowFromCurrent(restartIfFull = true): void {
   if (webglDegraded) return;
+  if (experienceMachine.getPhase() !== "TREE") {
+    gestureRecognizer.notifyManualTransition("REFORM");
+    experienceMachine.triggerReformToTree();
+  }
   progressOwner = "auto";
   syncResumeGestureButton();
 
@@ -385,7 +744,7 @@ function startAutoGrowFromCurrent(restartIfFull = true): void {
   const step = (nowMs: number): void => {
     if (!autoGrowActive) return;
     autoGrowRafId = requestAnimationFrame(step);
-    if (document.hidden) {
+    if (document.hidden || dialogEl.open) {
       autoGrowLastMs = null;
       return;
     }
@@ -410,7 +769,6 @@ function startAutoGrowFromCurrent(restartIfFull = true): void {
   }
 }
 
-// --- Stage Panel Visibility ---
 function setStagePanelOpen(open: boolean): void {
   if (webglDegraded) {
     gestureStagePanelEl.hidden = true;
@@ -425,7 +783,6 @@ function setStagePanelOpen(open: boolean): void {
   btnOpenGrowth.setAttribute("aria-expanded", open ? "true" : "false");
 }
 
-// --- Seal & Unseal Recipient Wish Logic (Decoupled from tree progress per UX review #1) ---
 function unsealActiveCard(opts: {
   moveFocusToWish: boolean;
   collapseStageOnNarrow: boolean;
@@ -444,7 +801,6 @@ function unsealActiveCard(opts: {
     activeView.wishCollapsed
   );
 
-  // On narrow screens, collapse the stage slider bar once unsealed so wish card has room
   if (
     opts.collapseStageOnNarrow &&
     window.innerWidth <= 680 &&
@@ -506,7 +862,8 @@ function updateSparkButtonDisplay(
   }
   btnSpark.disabled = sparked;
   if (sparked) {
-    btnSpark.textContent = `✦ 星光已送达 · ${sparkCount}`;
+    btnSpark.textContent =
+      sparkCount > 0 ? `✦ 星光已送达 · ${sparkCount}` : "✦ 星光已点亮";
   } else if (sparkCount > 0) {
     btnSpark.textContent = `✦ 点亮一颗星 · ${sparkCount}`;
   } else {
@@ -542,10 +899,15 @@ function renderWishCardUI(
 
   wishPanelEl.classList.toggle("is-collapsed", collapsed);
   btnToggleWish.setAttribute("aria-expanded", collapsed ? "false" : "true");
-  btnToggleWish.textContent = collapsed ? "展开祝福" : "收起祝福";
+  btnToggleWish.textContent = collapsed ? "读完整祝福" : "收起祝福";
 
   const cooldownRemSec = Math.ceil((sparkCooldownUntilMs - Date.now()) / 1000);
-  if (!viewerHasSparked && !isCreatorPreviewMode && cooldownRemSec > 0) {
+  if (
+    !viewerHasSparked &&
+    !isCreatorPreviewMode &&
+    !activeView.isStatelessCard &&
+    cooldownRemSec > 0
+  ) {
     updateSparkButtonDisplay(card.sparkCount, false, false);
     btnSpark.disabled = true;
     sparkFeedbackEl.textContent = `点亮太频繁，请 ${cooldownRemSec} 秒后再试。`;
@@ -567,6 +929,10 @@ function renderSealedCardUI(card: WishCardRecord): void {
 function applyViewStateToScreen(state: ViewState): void {
   applyThemeVisuals(state.presetId, state.headline);
   applyRevealProgress(state.revealProgress, { celebrateOnComplete: false });
+
+  const collected = getCollectedScenes(state.card?.slug ?? "default-home");
+  sceneController?.setCollectedScenes(collected);
+  syncCollectionIndicators(collected);
 
   if (state.mode === "recipient" && state.card) {
     if (state.cardUnsealed || webglDegraded || reducedMotionQuery.matches) {
@@ -594,6 +960,8 @@ function applyViewStateToScreen(state: ViewState): void {
     wishPanelEl.hidden = true;
     noticePanelEl.hidden = true;
   }
+
+  syncShowcaseHudUI();
 }
 
 // --- 3D Scene Initialization ---
@@ -618,31 +986,36 @@ function syncMotionToggleUi(): void {
 let lastHandFramePerfMs: number | null = null;
 
 const cameraController = new HandCameraController(mirrorCanvasEl, {
-  onStatusChange: (status, detailMessage) => {
+  onStatusChange: (status, detailMessage, errorReason) => {
     const isPreparing =
       status === "requesting-permission" || status === "loading-model";
     const isRunning = status === "running";
 
-    // Top-right always-visible camera guard widget
     cameraGuardWidgetEl.hidden = !(isPreparing || isRunning);
     mirrorFrameEl.hidden = !isRunning || isUiHidden;
-    btnCameraGuardStop.textContent = isPreparing ? "取消开启" : "关闭摄像头";
+    btnCameraGuardStop.textContent = isPreparing ? "取消" : "关闭摄像头";
 
-    // Stage panel & seal card buttons
     cameraRunningOptionsEl.hidden = !isRunning;
     if (isPreparing) {
-      btnPanelCamera.textContent = "取消开启";
-      btnSealCamera.textContent = "取消开启";
+      btnPanelCamera.textContent = "取消";
+      btnSealCamera.textContent = "取消";
     } else if (isRunning) {
-      btnPanelCamera.textContent = "关闭摄像头";
-      btnSealCamera.textContent = "摄像头已开启";
+      btnPanelCamera.textContent = "关闭手势";
+      btnSealCamera.textContent = "手势已开启";
       btnSealCamera.disabled = true;
       if (!autoGrowActive && progressOwner !== "manual") {
         progressOwner = "gesture";
       }
     } else {
+      gestureRecognizer.resetAll();
+      currentGestureArmed = false;
+      currentGestureReturnLock = false;
       btnPanelCamera.textContent =
-        status === "error" ? "重试手势识别" : "开启摄像头";
+        status === "error"
+          ? errorReason === "model-failed"
+            ? "重新加载手势"
+            : "重试手势"
+          : "开启摄像头";
       btnSealCamera.textContent = "开启摄像头";
       btnSealCamera.disabled = false;
       sceneController?.setGestureInput({ active: false });
@@ -659,6 +1032,8 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
       }
     }
     syncResumeGestureButton();
+    syncShowcaseHudUI();
+    syncGestureHintBar();
   },
   onFrame: (frame, noHandOver3Sec) => {
     const nowMs = performance.now();
@@ -669,61 +1044,127 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
     lastHandFramePerfMs = nowMs;
 
     if (!frame.hasHand) {
+      gestureRecognizer.evaluate(frame, experienceMachine.getPhase(), nowMs);
+      currentGestureArmed = false;
+      currentGestureReturnLock = false;
       mirrorPostureBadgeEl.textContent = "等待手入镜";
       if (noHandOver3Sec) {
         cameraStatusTextEl.textContent =
-          "把一只手完整放进画面，张开放大、握拳缩小。";
+          "请将单手放进画面，张掌进入五境、挥手选作品、握拳回树。";
       }
       sceneController?.setGestureInput({ active: false });
+      syncShowcaseHudUI();
+      syncGestureHintBar();
       return;
     }
 
-    // Update single concise posture badge inside Constellation Mirror
-    switch (frame.posture) {
-      case "fist":
-        mirrorPostureBadgeEl.textContent = "握拳 · 聚拢缩小";
-        break;
-      case "open":
-        mirrorPostureBadgeEl.textContent = "张手 · 舒展放大";
-        break;
-      case "pinch":
-        mirrorPostureBadgeEl.textContent = "轻捏 · 摘星流光";
-        break;
-      default:
-        mirrorPostureBadgeEl.textContent = "手掌已识别";
-    }
-
-    if (frame.pinchTriggered) {
-      sceneController?.triggerSparkBurst();
-      musicBox.playStarChimeIfActive();
-      cameraStatusTextEl.textContent = "已触发摘星流光（松开手指后可再次摘星）";
-    }
-
-    sceneController?.setGestureInput({
-      active: true,
-      visualScale: frame.visualScale,
-      nebulaSpread: frame.nebulaSpread,
-      azimuthOffset: frame.azimuthOffset,
-      polarOffset: frame.polarOffset,
-    });
-
-    // Update tree revealProgress only when gesture owns progress & reduced-motion not blocking
-    if (progressOwner === "gesture" && shouldPlayAnimation()) {
+    // If summon card is still sealed (< 100%), let open hand grow tree to 100% first!
+    if (
+      activeView.revealProgress < 0.995 &&
+      progressOwner === "gesture" &&
+      shouldPlayAnimation()
+    ) {
+      mirrorPostureBadgeEl.textContent =
+        frame.posture === "open" ? "张掌 · 唤醒圣诞树" : "手掌已识别";
       if (palmFollowEnabled) {
         applyRevealProgress(frame.palmFollowProgress, {
           celebrateOnComplete: true,
         });
-      } else if (
-        activeView.revealProgress < 1 &&
-        frame.growthVelocityPerSec > 0
-      ) {
-        const nextP = Math.min(
-          1,
-          activeView.revealProgress + frame.growthVelocityPerSec * dtSec
+      } else if (frame.growthVelocityPerSec > 0) {
+        applyRevealProgress(
+          Math.min(1, activeView.revealProgress + frame.growthVelocityPerSec * dtSec),
+          { celebrateOnComplete: true }
         );
-        applyRevealProgress(nextP, { celebrateOnComplete: true });
+      }
+      // Consume this open hand so reaching 100% unseals tree cleanly before next scatter
+      gestureRecognizer.notifyReturnedToTree();
+      sceneController?.setGestureInput({
+        active: true,
+        azimuthOffset: frame.azimuthOffset,
+        polarOffset: frame.polarOffset,
+      });
+      return;
+    }
+
+    // Evaluate discrete 7-state stage gesture intents when not frozen
+    if (!experienceMachine.isFrozen()) {
+      const evalRes = gestureRecognizer.evaluate(
+        frame,
+        experienceMachine.getPhase(),
+        nowMs
+      );
+      currentGestureArmed = evalRes.playArmed;
+      currentGestureReturnLock = evalRes.inReturnCenterLock;
+
+      switch (evalRes.intent) {
+        case "scatter":
+          if (experienceMachine.triggerScatter()) {
+            announcePolite("天女散花已展开，可左右挥手选择五境作品");
+          }
+          break;
+        case "wave-next": {
+          const nextId = experienceMachine.stepSelection(1);
+          if (nextId) {
+            syncShowcaseHudUI(true);
+            announcePolite(`已选中 ${getShowcaseSceneMeta(nextId).title}`);
+          }
+          break;
+        }
+        case "wave-prev": {
+          const prevId = experienceMachine.stepSelection(-1);
+          if (prevId) {
+            syncShowcaseHudUI(true);
+            announcePolite(`已选中 ${getShowcaseSceneMeta(prevId).title}`);
+          }
+          break;
+        }
+        case "expand-play": {
+          const meta = getShowcaseSceneMeta(experienceMachine.getSelectedSceneId());
+          if (experienceMachine.triggerPlaySelected()) {
+            announcePolite(`开始播放 ${meta.title}`);
+          }
+          break;
+        }
+        case "reform-tree":
+          if (experienceMachine.triggerReformToTree()) {
+            announcePolite("已收拢回到圣诞树");
+          }
+          break;
+        default:
+          break;
       }
     }
+
+    const phase = experienceMachine.getPhase();
+    if (frame.posture === "fist") {
+      mirrorPostureBadgeEl.textContent = "握拳 · 收拢回树";
+    } else if (phase === "SELECT" && currentGestureArmed) {
+      mirrorPostureBadgeEl.textContent = "微收就绪 · 再张掌播放";
+    } else if (frame.posture === "open") {
+      mirrorPostureBadgeEl.textContent =
+        phase === "TREE" ? "张掌 · 天女散花" : "手掌张开";
+    } else if (frame.posture === "pinch") {
+      mirrorPostureBadgeEl.textContent = "轻捏 · 摘星流光";
+    } else {
+      mirrorPostureBadgeEl.textContent = "手掌已识别";
+    }
+
+    if (frame.pinchTriggered && phase === "TREE") {
+      sceneController?.triggerSparkBurst();
+      musicBox.playStarChimeIfActive();
+    }
+
+    sceneController?.setGestureInput({
+      active: true,
+      nebulaSpread: frame.nebulaSpread,
+      azimuthOffset: frame.azimuthOffset,
+      polarOffset: frame.polarOffset,
+      windX: frame.mirroredX,
+      windY: -frame.normalizedY,
+    });
+
+    syncShowcaseHudUI();
+    syncGestureHintBar();
   },
 });
 
@@ -741,10 +1182,15 @@ try {
       }
     },
     onCameraOffsetChange: (isOffset) => {
-      btnResetView.hidden = !isOffset || webglDegraded || isUiHidden;
+      btnResetView.hidden =
+        !isOffset ||
+        webglDegraded ||
+        isUiHidden ||
+        experienceMachine.getPhase() !== "TREE";
     },
     onContextLostChange: (isLost) => {
       webglDegraded = isLost;
+      syncExperienceFrozenState();
       if (isLost) {
         stopAutoGrow(false);
         cameraController.stop("图形上下文已切换为静态海报，已停止摄像头");
@@ -765,6 +1211,7 @@ try {
         btnOpenGesture.hidden = false;
         btnOpenGrowth.hidden = false;
       }
+      syncShowcaseHudUI();
       syncMotionToggleUi();
     },
     onBlankCanvasWake: () => {
@@ -773,6 +1220,7 @@ try {
   });
 
   const syncCanvasSize = (): void => {
+    gestureRecognizer.resetAll();
     sceneController?.resize(
       window.innerWidth,
       window.innerHeight,
@@ -804,13 +1252,222 @@ try {
   syncMotionToggleUi();
 }
 
-// --- Idle Fade for Bottom Control Dock (Camera Guard never fades) ---
+// --- Foreground Experience Loop syncing 7-State Machine -> TreeEngine ---
+let lastExpTickMs: number | null = null;
+function stepExperienceLoop(nowMs: number): void {
+  requestAnimationFrame(stepExperienceLoop);
+  if (webglDegraded || !sceneController) {
+    lastExpTickMs = null;
+    return;
+  }
+  syncExperienceFrozenState();
+  const dtSec =
+    lastExpTickMs !== null ? Math.max(0, (nowMs - lastExpTickMs) / 1000) : 0;
+  lastExpTickMs = nowMs;
+
+  const prevPhase = experienceMachine.getPhase();
+  const snap = experienceMachine.tick(dtSec);
+
+  if (
+    snap.phase !== "TREE" ||
+    prevPhase !== "TREE" ||
+    snap.reformRipple > 0
+  ) {
+    const collectTargetNdc =
+      snap.phase === "COLLECT"
+        ? measureCollectSlotNdc(snap.selectedSceneId)
+        : undefined;
+
+    sceneController.setScatterState({
+      scatterProgress: snap.scatterProgress,
+      reformRipple: snap.reformRipple,
+      showcase: {
+        mode: snap.showcaseMode,
+        sceneId: snap.selectedSceneId,
+        localSeconds: snap.playLocalSeconds,
+        expandProgress: snap.expandProgress,
+        collectProgress: snap.collectProgress,
+        collectTargetNdc,
+        reducedMotion: reducedMotionQuery.matches,
+      },
+    });
+
+    if (snap.phase === "PLAY" || snap.phase === "EXPAND") {
+      syncShowcaseHudUI();
+    }
+  }
+}
+requestAnimationFrame(stepExperienceLoop);
+
+// --- Showcase Button, Keyboard & Touch Swipe Controls ---
+function enterFiveScenesManually(): void {
+  if (webglDegraded) return;
+  stopAutoGrow(false);
+  if (activeView.revealProgress < 1) {
+    applyRevealProgress(1, { celebrateOnComplete: false });
+  }
+  gestureRecognizer.notifyManualTransition("SCATTER");
+  if (experienceMachine.triggerScatter()) {
+    syncShowcaseHudUI();
+    announcePolite("已进入五境星光选择");
+  }
+}
+
+btnOpenShowcase.addEventListener("click", enterFiveScenesManually);
+
+btnScenePrev.addEventListener("click", () => {
+  const id = experienceMachine.stepSelection(-1);
+  if (id) {
+    syncShowcaseHudUI(true);
+    announcePolite(`已选中 ${getShowcaseSceneMeta(id).title}`);
+  }
+});
+
+btnSceneNext.addEventListener("click", () => {
+  const id = experienceMachine.stepSelection(1);
+  if (id) {
+    syncShowcaseHudUI(true);
+    announcePolite(`已选中 ${getShowcaseSceneMeta(id).title}`);
+  }
+});
+
+btnScenePlay.addEventListener("click", () => {
+  gestureRecognizer.notifyManualTransition("EXPAND");
+  const meta = getShowcaseSceneMeta(experienceMachine.getSelectedSceneId());
+  if (experienceMachine.triggerPlaySelected()) {
+    syncShowcaseHudUI();
+    announcePolite(`开始播放 ${meta.title}`);
+  }
+});
+
+btnBackToSelect.addEventListener("click", () => {
+  gestureRecognizer.notifyManualTransition("SELECT");
+  if (experienceMachine.returnToSelect()) {
+    syncShowcaseHudUI();
+    announcePolite("已返回选片");
+  }
+});
+
+function reformTreeManually(): void {
+  gestureRecognizer.notifyManualTransition("REFORM");
+  if (experienceMachine.triggerReformToTree()) {
+    syncShowcaseHudUI();
+    announcePolite("正在收拢回到圣诞树");
+  }
+}
+
+btnReformTree.addEventListener("click", reformTreeManually);
+btnPlayReform.addEventListener("click", reformTreeManually);
+
+// Touch horizontal swipe in SELECT (consumes trailing click)
+let swipePointerId: number | null = null;
+let swipeStartX = 0;
+let swipeStartY = 0;
+let swipeConsumed = false;
+let suppressClickUntilMs = 0;
+
+function onStageSwipeStart(e: PointerEvent): void {
+  if (
+    experienceMachine.getPhase() !== "SELECT" ||
+    dialogEl.open ||
+    !e.isPrimary
+  ) {
+    return;
+  }
+  swipePointerId = e.pointerId;
+  swipeStartX = e.clientX;
+  swipeStartY = e.clientY;
+  swipeConsumed = false;
+}
+
+function onStageSwipeMove(e: PointerEvent): void {
+  if (swipePointerId !== e.pointerId || swipeConsumed) return;
+  if (experienceMachine.getPhase() !== "SELECT") {
+    swipePointerId = null;
+    return;
+  }
+  const dx = e.clientX - swipeStartX;
+  const dy = e.clientY - swipeStartY;
+  if (Math.abs(dy) > 36 && Math.abs(dy) > Math.abs(dx)) {
+    // Vertical scroll/drag cancels horizontal swipe recognition
+    swipePointerId = null;
+    return;
+  }
+  if (Math.abs(dx) >= 44 && Math.abs(dx) >= Math.abs(dy) * 1.5) {
+    swipeConsumed = true;
+    suppressClickUntilMs = performance.now() + 380;
+    const nextId = experienceMachine.stepSelection(dx < 0 ? 1 : -1);
+    if (nextId) {
+      syncShowcaseHudUI(true);
+      announcePolite(`已选中 ${getShowcaseSceneMeta(nextId).title}`);
+    }
+  }
+}
+
+function onStageSwipeEnd(e: PointerEvent): void {
+  if (swipePointerId === e.pointerId) {
+    swipePointerId = null;
+  }
+}
+
+stageEl.addEventListener("pointerdown", onStageSwipeStart, { passive: true });
+stageEl.addEventListener("pointermove", onStageSwipeMove, { passive: true });
+stageEl.addEventListener("pointerup", onStageSwipeEnd, { passive: true });
+stageEl.addEventListener("pointercancel", onStageSwipeEnd, { passive: true });
+
+// Stage keyboard navigation (guarded against dialog, text inputs, and IME)
+window.addEventListener("keydown", (e) => {
+  if (e.isComposing || dialogEl.open) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+
+  const phase: ShowcaseStagePhase = experienceMachine.getPhase();
+  if (e.key === "Escape") {
+    if (!gestureStagePanelEl.hidden) {
+      setStagePanelOpen(false);
+      e.preventDefault();
+      return;
+    }
+    if (phase !== "TREE" && phase !== "REFORM") {
+      reformTreeManually();
+      e.preventDefault();
+    }
+    return;
+  }
+
+  if (phase === "SELECT" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    const delta = e.key === "ArrowLeft" ? -1 : 1;
+    const id = experienceMachine.stepSelection(delta);
+    if (id) {
+      syncShowcaseHudUI(true);
+      if (target?.classList.contains("gallery-slot")) {
+        gallerySlotButtons.get(id)?.focus();
+      }
+    }
+  }
+});
+
+// --- Idle Fade for Bottom Control Dock ---
 let idleTimer: number | undefined;
 function wakeControlDock(): void {
   controlDockEl.classList.remove("is-idle");
   window.clearTimeout(idleTimer);
   idleTimer = window.setTimeout(() => {
-    if (!dialogEl.open && !isUiHidden && gestureStagePanelEl.hidden) {
+    if (
+      !dialogEl.open &&
+      !isUiHidden &&
+      gestureStagePanelEl.hidden &&
+      experienceMachine.getPhase() === "TREE"
+    ) {
       controlDockEl.classList.add("is-idle");
     }
   }, 4000);
@@ -823,11 +1480,16 @@ wakeControlDock();
 
 // --- Visibility, Unload & Reduced Motion Listeners ---
 document.addEventListener("visibilitychange", () => {
+  syncExperienceFrozenState();
   if (document.hidden) {
     sceneController?.pause();
-    cameraController.stop("页面切入后台，本页已停止使用摄像头");
+    if (cameraController.getStatus() !== "idle") {
+      cameraController.stop("页面切回前台后可点击重新开启手势");
+      btnPanelCamera.textContent = "恢复手势";
+    }
     void musicBox.suspendForBackground();
   } else {
+    lastExpTickMs = null;
     if (shouldPlayAnimation()) {
       sceneController?.resume();
     }
@@ -844,15 +1506,15 @@ window.addEventListener("pagehide", () => {
 });
 
 reducedMotionQuery.addEventListener("change", () => {
+  experienceMachine.setReducedMotion(reducedMotionQuery.matches);
   if (userMotionOverride === null && sceneController) {
     if (reducedMotionQuery.matches) {
       stopAutoGrow(false);
-      sceneController.pause();
       if (activeView.mode === "recipient" && activeView.card && !activeView.cardUnsealed) {
         applyRevealProgress(1, { celebrateOnComplete: false });
         unsealActiveCard({ moveFocusToWish: false, collapseStageOnNarrow: false });
       }
-      sceneController.renderAt(0);
+      sceneController.renderAt(sceneController.getCurrentSeconds());
     } else if (!document.hidden) {
       sceneController.resume();
       sceneController.start();
@@ -897,9 +1559,8 @@ function handleCameraToggleAction(): void {
     st === "requesting-permission" ||
     st === "loading-model"
   ) {
-    cameraController.stop("本页已停止使用摄像头");
+    cameraController.stop("已关闭手势识别，可继续用触屏或鼠标操作");
   } else {
-    setStagePanelOpen(true);
     lastHandFramePerfMs = null;
     void cameraController.start();
   }
@@ -908,7 +1569,7 @@ function handleCameraToggleAction(): void {
 btnPanelCamera.addEventListener("click", handleCameraToggleAction);
 btnSealCamera.addEventListener("click", handleCameraToggleAction);
 btnCameraGuardStop.addEventListener("click", () => {
-  cameraController.stop("本页已停止使用摄像头");
+  cameraController.stop("已关闭手势识别");
   if (isUiHidden) {
     btnShowUi.focus();
   }
@@ -926,16 +1587,6 @@ btnPalmFollow.addEventListener("click", () => {
     "aria-pressed",
     palmFollowEnabled ? "true" : "false"
   );
-  if (palmFollowEnabled) {
-    stopAutoGrow(false);
-    progressOwner = "gesture";
-    syncResumeGestureButton();
-    cameraStatusTextEl.textContent =
-      "已开启掌心随动：张开手掌生长放大，握拳聚拢收回。";
-  } else {
-    cameraStatusTextEl.textContent =
-      "已切回生长锁定：长满 100% 后保持完整树，手势专注缩放。";
-  }
 });
 
 btnMirrorVideo.addEventListener("click", () => {
@@ -963,23 +1614,17 @@ btnCloseStagePanel.addEventListener("click", () => {
   setStagePanelOpen(false);
 });
 
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !dialogEl.open && !gestureStagePanelEl.hidden) {
-    setStagePanelOpen(false);
-  }
-});
-
 btnSealDirectOpen.addEventListener("click", () => {
   stopAutoGrow(false);
-  cameraController.stop("已直接展开祝福，停止使用摄像头");
+  cameraController.stop("已直接展开祝福");
   unsealActiveCard({ moveFocusToWish: true, collapseStageOnNarrow: true });
   applyRevealProgress(1, { celebrateOnComplete: true });
   wishRecipientEl.focus();
 });
 
-// --- Route Parsing & Initial Card Fetch (/c/:slug) ---
+// --- Route Parsing: Stateless #card=v1.<base64url> First, then /c/:slug ---
 function parseSlugFromLocation(): string | null {
-  const match = window.location.pathname.match(/^\/c\/([^/?#]+)\/?$/);
+  const match = window.location.pathname.match(/\/c\/([^/?#]+)\/?$/);
   if (match?.[1]) {
     try {
       return decodeURIComponent(match[1]);
@@ -988,6 +1633,85 @@ function parseSlugFromLocation(): string | null {
     }
   }
   return null;
+}
+
+function shouldCollapseLongWishOnNarrow(message: string): boolean {
+  if (window.innerWidth > 480) return false;
+  return countGraphemes(message) > 56 || message.split("\n").length > 2;
+}
+
+function applyHashCardOrFallback(rawHash: string): boolean {
+  const decoded = decodeShareCardHash(rawHash);
+  if (decoded.kind === "none") return false;
+
+  document.documentElement.classList.remove("is-card-route-booting");
+  stageEl.classList.remove("is-awaiting-card");
+  loadingPillEl.hidden = true;
+
+  if (decoded.kind === "ok") {
+    const { card } = decoded;
+    const effectiveRevealMode: CardRevealMode = isRevealMode(card.revealMode)
+      ? card.revealMode
+      : "instant";
+    const alreadyUnsealed =
+      effectiveRevealMode === "instant" ||
+      hasPersistedUnseal(card.slug) ||
+      reducedMotionQuery.matches ||
+      webglDegraded;
+
+    underlyingView = {
+      mode: "recipient",
+      presetId: card.presetId,
+      headline: card.headline,
+      card,
+      isStatelessCard: true,
+      viewerHasSparked: false,
+      wishCollapsed: shouldCollapseLongWishOnNarrow(card.message),
+      cardUnsealed: alreadyUnsealed,
+      revealProgress: alreadyUnsealed ? 1 : 0.06,
+      errorMessage: "",
+      errorCanRetry: false,
+    };
+
+    if (!isCreatorPreviewMode) {
+      activeView = underlyingView;
+      completionCelebratedForRun = alreadyUnsealed;
+      if (!dialogEl.open) {
+        applyViewStateToScreen(activeView);
+      }
+    }
+    if (webglReady && !webglDegraded) {
+      posterEl.classList.add("is-hidden");
+    }
+    document.title = `${card.headline} · 给 ${card.recipient} 的圣诞树`;
+    return true;
+  }
+
+  // Corrupted or unsupported #card= fragment -> open default card cleanly with notice
+  underlyingView = {
+    mode: "error",
+    presetId: "douyin-rose-gold",
+    headline: "Merry Christmas",
+    card: null,
+    isStatelessCard: false,
+    viewerHasSparked: false,
+    wishCollapsed: false,
+    cardUnsealed: true,
+    revealProgress: 1,
+    errorMessage: decoded.message,
+    errorCanRetry: false,
+  };
+  if (!isCreatorPreviewMode) {
+    activeView = underlyingView;
+    if (!dialogEl.open) {
+      applyViewStateToScreen(activeView);
+    }
+  }
+  if (webglReady && !webglDegraded) {
+    posterEl.classList.add("is-hidden");
+  }
+  announcePolite(decoded.message);
+  return true;
 }
 
 const activeSlugRoute = parseSlugFromLocation();
@@ -1002,6 +1726,7 @@ async function loadCardRoute(slug: string): Promise<void> {
       presetId: "douyin-rose-gold",
       headline: "Merry Christmas",
       card: null,
+      isStatelessCard: false,
       viewerHasSparked: false,
       wishCollapsed: false,
       cardUnsealed: true,
@@ -1051,8 +1776,9 @@ async function loadCardRoute(slug: string): Promise<void> {
       presetId: card.presetId,
       headline: card.headline,
       card,
+      isStatelessCard: false,
       viewerHasSparked,
-      wishCollapsed: false,
+      wishCollapsed: shouldCollapseLongWishOnNarrow(card.message),
       cardUnsealed: alreadyUnsealed,
       revealProgress: alreadyUnsealed ? 1 : 0.06,
       errorMessage: "",
@@ -1091,6 +1817,7 @@ async function loadCardRoute(slug: string): Promise<void> {
       presetId: "douyin-rose-gold",
       headline: "Merry Christmas",
       card: null,
+      isStatelessCard: false,
       viewerHasSparked: false,
       wishCollapsed: false,
       cardUnsealed: true,
@@ -1112,12 +1839,25 @@ async function loadCardRoute(slug: string): Promise<void> {
   }
 }
 
-if (activeSlugRoute !== null) {
-  void loadCardRoute(activeSlugRoute);
+if (!applyHashCardOrFallback(window.location.hash)) {
+  if (activeSlugRoute !== null) {
+    void loadCardRoute(activeSlugRoute);
+  } else {
+    document.documentElement.classList.remove("is-card-route-booting");
+    applyViewStateToScreen(activeView);
+    syncDockPrimaryLabel();
+  }
 } else {
-  applyViewStateToScreen(activeView);
   syncDockPrimaryLabel();
 }
+
+window.addEventListener("hashchange", () => {
+  if (window.location.hash.startsWith("#card=")) {
+    isCreatorPreviewMode = false;
+    previewBannerEl.hidden = true;
+    applyHashCardOrFallback(window.location.hash);
+  }
+});
 
 btnRetryLoad.addEventListener("click", () => {
   if (activeSlugRoute) {
@@ -1131,17 +1871,24 @@ btnToggleWish.addEventListener("click", () => {
   wishPanelEl.classList.toggle("is-collapsed", nextCollapsed);
   activeView.wishCollapsed = nextCollapsed;
   btnToggleWish.setAttribute("aria-expanded", nextCollapsed ? "false" : "true");
-  btnToggleWish.textContent = nextCollapsed ? "展开祝福" : "收起祝福";
+  btnToggleWish.textContent = nextCollapsed ? "读完整祝福" : "收起祝福";
 });
 
 let sparkRetryTimer: number | undefined;
 
 btnSpark.addEventListener("click", async () => {
-  if (isCreatorPreviewMode) {
+  if (isCreatorPreviewMode || activeView.isStatelessCard) {
     sceneController?.triggerSparkBurst();
-    sparkFeedbackEl.textContent = "预览演示：朋友打开正式链接后可在此点亮星光。";
-    sparkFeedbackEl.hidden = false;
-    announcePolite(sparkFeedbackEl.textContent);
+    musicBox.playStarChimeIfActive();
+    if (activeView.isStatelessCard && !isCreatorPreviewMode) {
+      activeView.viewerHasSparked = true;
+      updateSparkButtonDisplay(0, true, false);
+      announcePolite("星光已点亮");
+    } else {
+      sparkFeedbackEl.textContent = "预览演示：朋友打开正式链接后可在此点亮星光。";
+      sparkFeedbackEl.hidden = false;
+      announcePolite(sparkFeedbackEl.textContent);
+    }
     return;
   }
 
@@ -1183,7 +1930,11 @@ btnSpark.addEventListener("click", async () => {
           if (remaining <= 0) {
             window.clearInterval(sparkRetryTimer);
             sparkCooldownUntilMs = 0;
-            if (!dialogEl.open && !isCreatorPreviewMode && !underlyingView.viewerHasSparked) {
+            if (
+              !dialogEl.open &&
+              !isCreatorPreviewMode &&
+              !underlyingView.viewerHasSparked
+            ) {
               btnSpark.disabled = false;
               sparkFeedbackEl.hidden = true;
             }
@@ -1231,6 +1982,7 @@ btnMotionToggle.addEventListener("click", () => {
     sceneController.start();
     announcePolite("已开始播放动画");
   }
+  syncExperienceFrozenState();
   syncMotionToggleUi();
 });
 
@@ -1243,8 +1995,10 @@ btnHideUi.addEventListener("click", () => {
   wishCollapsedBeforeHide = activeView.wishCollapsed;
   stagePanelOpenBeforeHide = !gestureStagePanelEl.hidden;
   hudBottomEl.hidden = true;
+  showcaseHudEl.hidden = true;
+  gestureHintBarEl.hidden = true;
   previewBannerEl.hidden = true;
-  mirrorFrameEl.hidden = true; // Keep only camera stop button visible if camera is active
+  mirrorFrameEl.hidden = true;
   btnShowUi.hidden = false;
   btnShowUi.focus();
 });
@@ -1262,6 +2016,8 @@ btnShowUi.addEventListener("click", () => {
   setStagePanelOpen(stagePanelOpenBeforeHide);
   activeView.wishCollapsed = wishCollapsedBeforeHide;
   applyViewStateToScreen(activeView);
+  syncShowcaseHudUI();
+  syncGestureHintBar();
   wakeControlDock();
   btnHideUi.focus();
 });
@@ -1340,7 +2096,7 @@ function evaluateFieldConstraint(
     }
     case "message": {
       const r = validateMessage(el.value);
-      return { valid: r.valid, count: r.count, max: 120, errorMessage: r.errorMessage };
+      return { valid: r.valid, count: r.count, max: 160, errorMessage: r.errorMessage };
     }
     case "sender": {
       const r = validateSender(el.value);
@@ -1492,11 +2248,13 @@ function handleDraftLivePreview(): void {
 
   const previewHeadline = draft.headline.trim() || "Merry Christmas";
   applyThemeVisuals(draft.presetId, previewHeadline);
-  sceneController?.setRevealProgress(1);
+  if (experienceMachine.getPhase() === "TREE") {
+    sceneController?.setRevealProgress(1);
+  }
 
   const hasText =
     draft.recipient.trim().length > 0 || draft.message.trim().length > 0;
-  if (hasText) {
+  if (hasText && experienceMachine.getPhase() === "TREE") {
     renderWishCardUI(
       {
         slug: "preview00",
@@ -1529,11 +2287,31 @@ formEl
     });
   });
 
+// --- Share Sheet State Helpers ---
+function renderResultShareSheet(result: {
+  card: WishCardRecord;
+  shareUrl: string;
+  isPublicHttps: boolean;
+}): void {
+  outputShareUrlEl.value = result.shareUrl;
+  shareLocalWarningEl.hidden = result.isPublicHttps;
+  const canNativeShare =
+    result.isPublicHttps && typeof navigator.share === "function";
+  btnShareCard.hidden = !canNativeShare;
+  copyStatusBubbleEl.textContent = "";
+  copyStatusBubbleEl.classList.remove("is-visible");
+  copyFeedbackEl.hidden = true;
+}
+
 // --- Opening & Closing Customize Dialog ---
-function openCustomizeDialog(mode: "draft" | "result" | "new-from-friend"): void {
-  // Always stop active camera session & auto-grow when opening dialog per UX review #3
+function openCustomizeDialog(
+  mode: "draft" | "result" | "new-from-friend",
+  triggerEl?: HTMLElement | null
+): void {
+  triggerElementBeforeDialog =
+    triggerEl ?? (document.activeElement as HTMLElement | null);
   stopAutoGrow(false);
-  cameraController.stop("打开定制抽屉，本页已停止使用摄像头");
+  gestureRecognizer.resetAll();
 
   if (isCreatorPreviewMode) {
     isCreatorPreviewMode = false;
@@ -1548,22 +2326,22 @@ function openCustomizeDialog(mode: "draft" | "result" | "new-from-friend"): void
   if (mode === "result" && lastGeneratedResult) {
     formViewEl.hidden = true;
     resultViewEl.hidden = false;
-    outputShareUrlEl.value = lastGeneratedResult.shareUrl;
+    renderResultShareSheet(lastGeneratedResult);
     applyThemeVisuals(
       lastGeneratedResult.card.presetId,
       lastGeneratedResult.card.headline
     );
-    sceneController?.setRevealProgress(1);
-    renderWishCardUI(lastGeneratedResult.card, false, false);
     dialogEl.showModal();
+    syncExperienceFrozenState();
+    syncGestureHintBar();
     resultTitleEl.focus();
     return;
   }
 
-    if (mode === "new-from-friend") {
-      isReEditingAfterGenerate = false;
-      editingFromGeneratedSlug = null;
-    }
+  if (mode === "new-from-friend") {
+    isReEditingAfterGenerate = false;
+    editingFromGeneratedSlug = null;
+  }
 
   btnSubmitCard.textContent = isReEditingAfterGenerate
     ? "生成新链接"
@@ -1573,23 +2351,25 @@ function openCustomizeDialog(mode: "draft" | "result" | "new-from-friend"): void
   populateFormFromDraft(memoryDraft);
 
   dialogEl.showModal();
+  syncExperienceFrozenState();
+  syncGestureHintBar();
   handleDraftLivePreview();
 }
 
 btnOpenCustomize.addEventListener("click", () => {
   if (lastGeneratedResult && !isCreatorPreviewMode) {
-    openCustomizeDialog("result");
+    openCustomizeDialog("result", btnOpenCustomize);
   } else {
-    openCustomizeDialog("draft");
+    openCustomizeDialog("draft", btnOpenCustomize);
   }
 });
 
 btnMakeOwn.addEventListener("click", () => {
-  openCustomizeDialog("new-from-friend");
+  openCustomizeDialog("new-from-friend", btnMakeOwn);
 });
 
 btnNoticeCreate.addEventListener("click", () => {
-  openCustomizeDialog("draft");
+  openCustomizeDialog("draft", btnNoticeCreate);
 });
 
 btnDialogCloseTop.addEventListener("click", () => dialogEl.close());
@@ -1600,6 +2380,9 @@ dialogEl.addEventListener("close", () => {
   dialogEl.returnValue = "";
   dialogEl.style.maxHeight = "";
   sceneController?.setInteractionLocked(false);
+  lastExpTickMs = null;
+  syncExperienceFrozenState();
+  syncGestureHintBar();
 
   if (!isCreatorPreviewMode) {
     activeView = underlyingView;
@@ -1607,9 +2390,20 @@ dialogEl.addEventListener("close", () => {
   }
   syncDockPrimaryLabel();
   wakeControlDock();
+
+  if (pendingToastWhileDialogOpen) {
+    const queued = pendingToastWhileDialogOpen;
+    pendingToastWhileDialogOpen = null;
+    showCollectionToast(queued);
+  }
+
+  if (triggerElementBeforeDialog && triggerElementBeforeDialog.isConnected) {
+    triggerElementBeforeDialog.focus({ preventScroll: true });
+  }
+  triggerElementBeforeDialog = null;
 });
 
-// --- Submit Form -> Mint Short Link ---
+// --- Submit Form -> Mint Stateless #card=v1.<base64url> (+ Optional Server Sync) ---
 let createCooldownTimer: number | undefined;
 
 function clearCreateCooldown(): void {
@@ -1639,32 +2433,84 @@ formEl.addEventListener("submit", async (e) => {
     return;
   }
 
+  const candidateId = editingFromGeneratedSlug ?? generateShareCardId(10);
+  const localShare = buildValidatedShareCardUrl(
+    fullCheck.payload,
+    candidateId,
+    configuredPublicOrigin
+  );
+
+  if (!localShare.ok) {
+    submitErrorBannerEl.hidden = false;
+    submitErrorTextEl.textContent = localShare.errorMessage;
+    submitErrorBannerEl.scrollIntoView({ block: "nearest" });
+    announcePolite(localShare.errorMessage);
+    return;
+  }
+
   clearCreateCooldown();
   btnSubmitCard.disabled = true;
   const originalBtnLabel = btnSubmitCard.textContent;
   btnSubmitCard.textContent = "正在生成链接…";
 
   try {
-    const { card, sharePath } = await createWishCard(fullCheck.payload);
-    card.revealMode = card.revealMode ?? fullCheck.payload.revealMode;
-    const shareUrl = new URL(sharePath, window.location.origin).toString();
-    saveGeneratedState({ card, shareUrl });
+    let finalCard: WishCardRecord = localShare.card;
+    let finalShareUrl = localShare.shareUrl;
+    let finalIsPublicHttps = localShare.isPublicHttps;
+
+    // Best-effort sync with optional full-stack /api/cards when available
+    try {
+      const apiRes = await createWishCard(fullCheck.payload);
+      finalCard = {
+        ...apiRes.card,
+        revealMode: apiRes.card.revealMode ?? fullCheck.payload.revealMode,
+      };
+      if (apiRes.publicShareUrl) {
+        finalShareUrl = apiRes.publicShareUrl;
+        finalIsPublicHttps = true;
+      } else {
+        const rebuilt = buildValidatedShareCardUrl(
+          fullCheck.payload,
+          finalCard.slug,
+          configuredPublicOrigin
+        );
+        if (rebuilt.ok) {
+          finalShareUrl = rebuilt.shareUrl;
+          finalIsPublicHttps = rebuilt.isPublicHttps;
+        }
+      }
+    } catch (apiErr) {
+      // On pure static hosting (GitHub Pages), /api/cards is absent -> use stateless #card=v1 link seamlessly!
+      if (apiErr instanceof ApiClientError && apiErr.detail.status === 429) {
+        throw apiErr;
+      }
+      if (
+        apiErr instanceof ApiClientError &&
+        apiErr.detail.status === 400 &&
+        apiErr.detail.code === "VALIDATION_ERROR"
+      ) {
+        throw apiErr;
+      }
+    }
+
+    const generated = {
+      card: finalCard,
+      shareUrl: finalShareUrl,
+      isPublicHttps: finalIsPublicHttps,
+    };
+    saveGeneratedState(generated);
     isReEditingAfterGenerate = false;
-    editingFromGeneratedSlug = null;
+    editingFromGeneratedSlug = finalCard.slug;
 
     if (dialogEl.open) {
-      outputShareUrlEl.value = shareUrl;
-      copyFeedbackEl.hidden = true;
+      renderResultShareSheet(generated);
       formViewEl.hidden = true;
       resultViewEl.hidden = false;
 
-      applyThemeVisuals(card.presetId, card.headline);
-      sceneController?.setRevealProgress(1);
-      renderWishCardUI(card, false, false);
-
+      applyThemeVisuals(finalCard.presetId, finalCard.headline);
       resultTitleEl.focus();
     }
-    announcePolite("专属圣诞树链接已生成");
+    announcePolite("专属圣诞树贺卡链接已生成");
   } catch (err) {
     if (dialogEl.open) {
       submitErrorBannerEl.hidden = false;
@@ -1703,34 +2549,73 @@ formEl.addEventListener("submit", async (e) => {
   }
 });
 
-// --- Result Actions: Copy, Continue Edit, Create Another, Creator Preview ---
+// --- Result Actions: Native Share, Copy Button (Modern Web Guidance), Edit & Preview ---
+btnShareCard.addEventListener("click", async () => {
+  if (!lastGeneratedResult || typeof navigator.share !== "function") return;
+  isShareSheetOpen = true;
+  syncExperienceFrozenState();
+  try {
+    await navigator.share({
+      title: `${lastGeneratedResult.card.headline} · 给 ${lastGeneratedResult.card.recipient} 的圣诞贺卡`,
+      text: lastGeneratedResult.card.message,
+      url: lastGeneratedResult.shareUrl,
+    });
+  } catch {
+    // User cancelled share sheet -> remain in dialog peacefully
+  } finally {
+    isShareSheetOpen = false;
+    syncExperienceFrozenState();
+  }
+});
+
+let copyBubbleTimer: number | undefined;
+let lastCopyAnnounced = "";
+
 btnCopyUrl.addEventListener("click", async () => {
   const url = outputShareUrlEl.value;
   if (!url) return;
 
+  window.clearTimeout(copyBubbleTimer);
+  btnCopyUrl.removeAttribute("data-copied");
+  btnCopyUrl.removeAttribute("data-failed");
+
   try {
     await navigator.clipboard.writeText(url);
-    copyFeedbackEl.textContent = "链接已复制";
-    copyFeedbackEl.hidden = false;
-    announcePolite("链接已复制");
+    let msg = "链接已复制";
+    if (msg === lastCopyAnnounced) msg += "\u00A0";
+    lastCopyAnnounced = msg;
+
+    btnCopyUrl.setAttribute("data-copied", "");
+    copyStatusBubbleEl.textContent = "";
+    requestAnimationFrame(() => {
+      copyStatusBubbleEl.textContent = msg;
+      copyStatusBubbleEl.classList.add("is-visible");
+    });
+    copyFeedbackEl.hidden = true;
+    copyBubbleTimer = window.setTimeout(() => {
+      btnCopyUrl.removeAttribute("data-copied");
+      copyStatusBubbleEl.classList.remove("is-visible");
+      copyStatusBubbleEl.textContent = "";
+    }, 2200);
   } catch {
+    btnCopyUrl.setAttribute("data-failed", "");
     outputShareUrlEl.focus();
     outputShareUrlEl.select();
     const isTouch =
       window.matchMedia("(pointer: coarse)").matches ||
       navigator.maxTouchPoints > 0;
-    copyFeedbackEl.textContent = isTouch
-      ? "长按上方链接，选择“复制”"
-      : "选中上方链接后按 Ctrl+C 或 ⌘C 复制";
+    const fallbackMsg = isTouch
+      ? "长按上方链接选择“复制”"
+      : "已选中链接，按 Ctrl+C 或 ⌘C 复制";
+    copyFeedbackEl.textContent = fallbackMsg;
     copyFeedbackEl.hidden = false;
-    announcePolite(copyFeedbackEl.textContent);
+    announcePolite(fallbackMsg);
   }
 });
 
 btnContinueEdit.addEventListener("click", () => {
   if (!lastGeneratedResult) return;
   const { card } = lastGeneratedResult;
-  // Seed draft from generated card only on first re-edit of this slug; preserve subsequent unsaved edits!
   if (editingFromGeneratedSlug !== card.slug) {
     const editDraft: CardDraftInput = {
       presetId: card.presetId,
@@ -1774,7 +2659,6 @@ btnCreateAnother.addEventListener("click", () => {
   inputRecipient.focus();
 });
 
-// Authentic Creator Preview (tests summon from 6% or instant from 100%, survives hide/show UI)
 btnPreviewRecipient.addEventListener("click", () => {
   if (!lastGeneratedResult) return;
   isCreatorPreviewMode = true;
@@ -1792,8 +2676,9 @@ btnPreviewRecipient.addEventListener("click", () => {
     presetId: previewCard.presetId,
     headline: previewCard.headline,
     card: previewCard,
+    isStatelessCard: true,
     viewerHasSparked: false,
-    wishCollapsed: false,
+    wishCollapsed: shouldCollapseLongWishOnNarrow(previewCard.message),
     cardUnsealed: startUnsealed,
     revealProgress: startUnsealed ? 1 : 0.06,
     errorMessage: "",
@@ -1808,12 +2693,11 @@ btnPreviewRecipient.addEventListener("click", () => {
 });
 
 btnExitPreview.addEventListener("click", () => {
-  cameraController.stop("退出预览，本页已停止使用摄像头");
   stopAutoGrow(false);
-  openCustomizeDialog("result");
+  openCustomizeDialog("result", btnExitPreview);
 });
 
-// Expose deterministic scene & reveal hook for automated verification
+// Expose deterministic scene & experience hooks for automated verification
 (
   window as unknown as {
     __christmasScene?: Pick<
@@ -1824,7 +2708,15 @@ btnExitPreview.addEventListener("click", () => {
       | "getQuality"
       | "setRevealProgress"
       | "getRevealProgress"
+      | "getScatterProgress"
     >;
+    __christmasExperience?: {
+      getSnapshot: () => ReturnType<FiveSceneExperienceMachine["getSnapshot"]>;
+      enterShowcase: () => void;
+      selectScene: (index: number) => void;
+      playSelected: () => void;
+      reformTree: () => void;
+    };
   }
 ).__christmasScene = {
   renderAt: (sec: number) => {
@@ -1839,4 +2731,29 @@ btnExitPreview.addEventListener("click", () => {
     applyRevealProgress(p, { celebrateOnComplete: true });
   },
   getRevealProgress: () => sceneController?.getRevealProgress() ?? 1,
+  getScatterProgress: () => sceneController?.getScatterProgress() ?? 0,
+};
+
+(
+  window as unknown as {
+    __christmasExperience?: {
+      getSnapshot: () => ReturnType<FiveSceneExperienceMachine["getSnapshot"]>;
+      enterShowcase: () => void;
+      selectScene: (index: number) => void;
+      playSelected: () => void;
+      reformTree: () => void;
+    };
+  }
+).__christmasExperience = {
+  getSnapshot: () => experienceMachine.getSnapshot(),
+  enterShowcase: () => enterFiveScenesManually(),
+  selectScene: (index: number) => {
+    experienceMachine.selectByIndex(index);
+    syncShowcaseHudUI(true);
+  },
+  playSelected: () => {
+    experienceMachine.triggerPlaySelected();
+    syncShowcaseHudUI();
+  },
+  reformTree: () => reformTreeManually(),
 };

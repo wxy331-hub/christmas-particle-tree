@@ -35,9 +35,10 @@ describe("web validation & grapheme counting", () => {
       errorMessage: "请填写祝福内容",
     });
 
-    expect(validateMessage("星".repeat(121))).toMatchObject({
+    expect(validateMessage("星".repeat(160)).valid).toBe(true);
+    expect(validateMessage("星".repeat(161))).toMatchObject({
       valid: false,
-      errorMessage: "祝福内容最多 120 个字符",
+      errorMessage: "祝福内容最多 160 个字符",
     });
   });
 

@@ -7,7 +7,7 @@ import type { CardInput } from "./validation.js";
 
 const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-function randomSlug(): string {
+export function randomSlug(): string {
   return Array.from({ length: 8 }, () => alphabet.charAt(randomInt(alphabet.length))).join("");
 }
 
@@ -70,14 +70,11 @@ export function openCardDatabase(path: string) {
       checkHealth() {
         if (health.get()?.ready !== 1) throw new Error("SQLite 健康检查失败");
       },
-      createCard(input: CardInput, createdAt: string) {
-        for (;;) {
-          const slug = randomSlug();
-          const row = insertCard.run(
-            slug, input.presetId, input.revealMode, input.headline, input.recipient, input.message, input.sender, createdAt,
-          );
-          if (row.changes === 1) return { slug, ...input, sparkCount: 0, viewCount: 0, createdAt };
-        }
+      tryCreateCard(slug: string, input: CardInput, createdAt: string) {
+        const row = insertCard.run(
+          slug, input.presetId, input.revealMode, input.headline, input.recipient, input.message, input.sender, createdAt,
+        );
+        return row.changes === 1 ? { slug, ...input, sparkCount: 0, viewCount: 0, createdAt } : null;
       },
       hasCard(slug: string) {
         return exists.get(slug) !== undefined;

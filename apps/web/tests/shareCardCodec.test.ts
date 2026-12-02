@@ -1,0 +1,147 @@
+import { describe, expect, it } from "vitest";
+import { FiveSceneExperienceMachine } from "../src/experienceMachine";
+import { resolveMediaPipeAssetUrls } from "../src/handCamera";
+import {
+  buildValidatedShareCardUrl,
+  decodeShareCardHash,
+  encodeShareCardHash,
+  markSceneCollected,
+  normalizePublicShareOrigin,
+} from "../src/shareCardCodec";
+
+describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machine", () => {
+  it("round-trips CJK, emojis, and multiline blessings via #card=v1.<base64url>", () => {
+    const hash = encodeShareCardHash({
+      id: "AbCdEf1234",
+      presetId: "aurora-snow",
+      revealMode: "summon",
+      headline: "Merry Christmas",
+      recipient: "阿宁🎄",
+      message: "愿极光与六角雪花落在你肩头\n圣诞快乐✨👨‍👩‍👧",
+      sender: "小周",
+    });
+
+    expect(hash.startsWith("#card=v1.")).toBe(true);
+    const decoded = decodeShareCardHash(
+      `https://wxy331-hub.github.io/christmas-particle-tree/${hash}`
+    );
+    expect(decoded.kind).toBe("ok");
+    if (decoded.kind === "ok") {
+      expect(decoded.card.slug).toBe("AbCdEf1234");
+      expect(decoded.card.presetId).toBe("aurora-snow");
+      expect(decoded.card.recipient).toBe("阿宁🎄");
+      expect(decoded.card.message).toBe(
+        "愿极光与六角雪花落在你肩头\n圣诞快乐✨👨‍👩‍👧"
+      );
+      expect(decoded.card.sender).toBe("小周");
+    }
+  });
+
+  it("distinguishes corrupted payload vs unsupported v2 version and guards localhost origins", () => {
+    expect(decodeShareCardHash("#card=v2.eyJ2IjoyfQ")).toEqual({
+      kind: "unsupported-version",
+      message: "暂不支持此版本，已打开默认贺卡",
+    });
+    expect(decodeShareCardHash("#card=v1.not-valid-json!!!")).toEqual({
+      kind: "invalid",
+      message: "链接不完整，已打开默认贺卡",
+    });
+
+    expect(normalizePublicShareOrigin("http://localhost:5173")).toBeNull();
+    expect(normalizePublicShareOrigin("https://192.168.1.5/card")).toBeNull();
+    expect(
+      normalizePublicShareOrigin(
+        "https://wxy331-hub.github.io/christmas-particle-tree"
+      )
+    ).toBe("https://wxy331-hub.github.io/christmas-particle-tree/");
+
+    const builtPublic = buildValidatedShareCardUrl(
+      {
+        presetId: "douyin-rose-gold",
+        revealMode: "instant",
+        headline: "",
+        recipient: "好友",
+        message: "平安喜乐",
+        sender: "我",
+      },
+      "CardId2026",
+      "https://wxy331-hub.github.io/christmas-particle-tree/",
+      {
+        protocol: "http:",
+        hostname: "localhost",
+        origin: "http://localhost:5173",
+        pathname: "/",
+      }
+    );
+    expect(builtPublic.ok).toBe(true);
+    if (builtPublic.ok) {
+      expect(builtPublic.isPublicHttps).toBe(true);
+      expect(
+        builtPublic.shareUrl.startsWith(
+          "https://wxy331-hub.github.io/christmas-particle-tree/#card=v1."
+        )
+      ).toBe(true);
+    }
+  });
+
+  it("resolves MediaPipe WASM and model URLs relative to GitHub Pages repo subpath", () => {
+    const urls = resolveMediaPipeAssetUrls(
+      "/christmas-particle-tree/",
+      "https://wxy331-hub.github.io/christmas-particle-tree/"
+    );
+    expect(urls.wasmBaseUrl).toBe(
+      "https://wxy331-hub.github.io/christmas-particle-tree/mediapipe/wasm"
+    );
+    expect(urls.modelUrl).toBe(
+      "https://wxy331-hub.github.io/christmas-particle-tree/mediapipe/hand_landmarker.task"
+    );
+  });
+
+  it("runs full 7-state cycle, awards badge only at natural end, and handles early exit", () => {
+    const completed: string[] = [];
+    const machine = new FiveSceneExperienceMachine({
+      onSceneComplete: (id) => completed.push(id),
+    });
+
+    expect(machine.getPhase()).toBe("TREE");
+    expect(machine.triggerScatter()).toBe(true);
+    expect(machine.getPhase()).toBe("SCATTER");
+
+    // Advance to SELECT
+    for (let i = 0; i < 12; i++) machine.tick(0.1);
+    expect(machine.getPhase()).toBe("SELECT");
+    expect(machine.getSelectedSceneId()).toBe("orbit");
+
+    // Select Rose (9s) -> Play -> exit midway -> 0 completions
+    machine.selectByIndex(1);
+    expect(machine.getSelectedSceneId()).toBe("rose");
+    machine.triggerPlaySelected();
+    for (let i = 0; i < 6; i++) machine.tick(0.1);
+    expect(machine.getPhase()).toBe("PLAY");
+    machine.tick(0.1);
+    machine.triggerReformToTree();
+    expect(completed).toHaveLength(0);
+
+    // Finish reforming to TREE
+    for (let i = 0; i < 12; i++) machine.tick(0.1);
+    expect(machine.getPhase()).toBe("TREE");
+
+    // Scatter again -> Play Rose to natural 9s end -> awards rose ONCE and enters COLLECT -> SELECT
+    machine.triggerScatter();
+    for (let i = 0; i < 12; i++) machine.tick(0.1);
+    machine.triggerPlaySelected();
+    for (let i = 0; i < 6; i++) machine.tick(0.1);
+    for (let i = 0; i < 95; i++) machine.tick(0.1);
+    expect(completed).toEqual(["rose"]);
+    expect(machine.getPhase()).toBe("COLLECT");
+
+    for (let i = 0; i < 10; i++) machine.tick(0.1);
+    expect(machine.getPhase()).toBe("SELECT");
+
+    const rec1 = markSceneCollected("cardTest01", "rose");
+    expect(rec1.newlyLit).toBe(true);
+    const rec2 = markSceneCollected("cardTest01", "rose");
+    expect(rec2.newlyLit).toBe(false);
+    expect(rec2.collected.size).toBe(1);
+  });
+});

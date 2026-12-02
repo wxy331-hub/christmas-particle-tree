@@ -29,7 +29,9 @@ export function findStaticRoot(directory = process.env.STATIC_WEB_DIR ?? resolve
   }
 }
 
-export async function serveStatic(root: string, rawPath: string, head: boolean, response: ServerResponse) {
+export async function serveStatic(
+  root: string, rawPath: string, head: boolean, response: ServerResponse, mountPath = "/",
+) {
   // 保留请求中的原始路径段，先解码检查，再交给文件系统解析。
   let path: string;
   try {
@@ -40,8 +42,16 @@ export async function serveStatic(root: string, rawPath: string, head: boolean, 
   if (!path.startsWith("/") || path.startsWith("//") || /[\\:\0]/.test(path) || path.split("/").includes("..")) {
     return false;
   }
+  const cardRoute = /^\/c\/[^/]+\/?$/;
+  let serveCardPage = cardRoute.test(path);
+  const mountPrefix = mountPath.replace(/\/+$/, "");
+  if (mountPrefix && (rawPath === mountPrefix || rawPath.startsWith(mountPrefix + "/"))) {
+    path = path.slice(decodeURIComponent(mountPrefix).length) || "/";
+    if (path.startsWith("//")) return false;
+    serveCardPage ||= cardRoute.test(path);
+  }
   const candidates = [path === "/" ? "/index.html" : path];
-  if (/^\/c\/[^/]+\/?$/.test(path)) candidates.push("/index.html");
+  if (serveCardPage) candidates.push("/index.html");
 
   for (const candidate of candidates) {
     let file: string;

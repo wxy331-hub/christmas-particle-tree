@@ -3,6 +3,7 @@ import {
   PresetId,
   QualityTier,
   QUALITY_BUDGETS,
+  ShowcaseSceneId,
   TREE_PRESETS,
   TreeThemePreset,
 } from "./presets";
@@ -17,31 +18,50 @@ import {
   computeProgressiveMask,
   createFivePointStarShape,
   createSeededRng,
+  generateCrystalSnowflakeGeometry,
   generateFoliageGeometry,
   generateRibbonGeometry,
-  generateSnowAndStarsGeometry,
+  generateStarfieldGeometry,
   generateVortexGeometry,
   getStarCenterY,
   TREE_DIMENSIONS,
 } from "./geometry";
 import {
+  createAuroraSkyMaterial,
+  createCrystalSnowflakeMaterial,
   createFoliageMaterial,
   createRibbonMaterial,
-  createSnowMaterial,
+  createStarfieldMaterial,
   createStarHaloMaterial,
   createVortexMaterial,
 } from "./materials";
+import {
+  createShowcaseController,
+  ShowcaseRenderParams,
+} from "./showcase";
 
 export interface GestureSceneInput {
   active: boolean;
-  /** Visual scale factor: >1 enlarges tree (zooms closer), <1 shrinks tree */
+  /** Optional legacy visual scale factor */
   visualScale?: number;
-  /** Subtle radial nebula expansion in [0, 1] when palm opens fully */
+  /** Subtle radial nebula expansion in [0, 1] */
   nebulaSpread?: number;
   /** Additive horizontal orbit offset in radians from palm X */
   azimuthOffset?: number;
   /** Additive polar pitch offset in radians from palm Y */
   polarOffset?: number;
+  /** Normalized palm wind sway [-1, 1] while scattered */
+  windX?: number;
+  windY?: number;
+}
+
+export interface ScatterStageInput {
+  /** 0 = exact Christmas tree form, 1 = celestial blossom scattered form */
+  scatterProgress: number;
+  /** 0..1 golden convergence ripple sweeping tree upon full reform */
+  reformRipple?: number;
+  /** Optional 5-scene showcase state */
+  showcase?: Omit<ShowcaseRenderParams, "ambientPhase">;
 }
 
 export interface RendererAdapter {
@@ -80,6 +100,9 @@ export interface TreeSceneController {
   setRevealProgress: (progress: number) => void;
   getRevealProgress: () => number;
   setGestureInput: (input: GestureSceneInput) => void;
+  setScatterState: (state: ScatterStageInput) => void;
+  getScatterProgress: () => number;
+  setCollectedScenes: (sceneIds: Iterable<ShowcaseSceneId>) => void;
   setPreset: (presetId: PresetId) => void;
   getPreset: () => TreeThemePreset;
   setQuality: (tier: QualityTier) => void;
@@ -140,9 +163,15 @@ export function createScene(
   renderer.setClearColor(new THREE.Color(currentPreset.backgroundHex), 1);
 
   const scene = new THREE.Scene();
-  scene.fog = new THREE.FogExp2(currentPreset.backgroundHex, 0.022);
+  const camera = new THREE.PerspectiveCamera(38, 1, 0.2, 90);
 
-  const camera = new THREE.PerspectiveCamera(38, 1, 0.2, 85);
+  // Fullscreen Aurora Borealis Sky Layer (rendered behind all 3D geometry)
+  const auroraGeo = new THREE.PlaneGeometry(2, 2);
+  const auroraMat = createAuroraSkyMaterial(currentPreset);
+  const auroraMesh = new THREE.Mesh(auroraGeo, auroraMat);
+  auroraMesh.frustumCulled = false;
+  auroraMesh.renderOrder = -100;
+  scene.add(auroraMesh);
 
   const treeGroup = new THREE.Group();
   const vortexGroup = new THREE.Group();
@@ -160,6 +189,7 @@ export function createScene(
     side: THREE.DoubleSide,
     transparent: true,
     opacity: 1,
+    depthWrite: false,
   });
   const starMesh = new THREE.Mesh(starGeometry, starCoreMat);
 
@@ -189,20 +219,36 @@ export function createScene(
     effectiveDpr,
     currentPreset.starCoronaHex
   );
-  const snowMat = createSnowMaterial(effectiveDpr);
+  const starfieldMat = createStarfieldMaterial(effectiveDpr);
+  const crystalSnowMat = createCrystalSnowflakeMaterial();
+
+  const showcase = createShowcaseController(
+    scene,
+    QUALITY_BUDGETS[currentQuality].stagePointCount,
+    currentPreset,
+    seed,
+    effectiveDpr
+  );
+
+  let scatterState: ScatterStageInput = {
+    scatterProgress: 0,
+    reformRipple: 0,
+  };
+  let collectedSceneIds = new Set<ShowcaseSceneId>();
 
   function syncRevealUniforms(): void {
     foliageMat.uniforms["uReveal"]!.value = revealProgress;
     ribbonMat.uniforms["uReveal"]!.value = revealProgress;
     vortexMat.uniforms["uReveal"]!.value = revealProgress;
-    snowMat.uniforms["uReveal"]!.value = revealProgress;
+    crystalSnowMat.uniforms["uReveal"]!.value = revealProgress;
   }
   syncRevealUniforms();
 
   let foliagePoints: THREE.Points | null = null;
   let ribbonPoints: THREE.Points | null = null;
   let vortexPoints: THREE.Points | null = null;
-  let snowPoints: THREE.Points | null = null;
+  let starfieldPoints: THREE.Points | null = null;
+  let crystalSnowMesh: THREE.Mesh | null = null;
 
   // Spark burst particles
   const sparkCount = 90;
@@ -249,43 +295,60 @@ export function createScene(
       vortexGroup.remove(vortexPoints);
       vortexPoints.geometry.dispose();
     }
-    if (snowPoints) {
-      scene.remove(snowPoints);
-      snowPoints.geometry.dispose();
+    if (starfieldPoints) {
+      scene.remove(starfieldPoints);
+      starfieldPoints.geometry.dispose();
+    }
+    if (crystalSnowMesh) {
+      scene.remove(crystalSnowMesh);
+      crystalSnowMesh.geometry.dispose();
     }
 
     foliagePoints = new THREE.Points(
       generateFoliageGeometry(budget.foliageCount, currentPreset, seed),
       foliageMat
     );
+    foliagePoints.frustumCulled = false;
+
     ribbonPoints = new THREE.Points(
       generateRibbonGeometry(budget.ribbonCount, currentPreset, seed),
       ribbonMat
     );
+    ribbonPoints.frustumCulled = false;
+
     vortexPoints = new THREE.Points(
       generateVortexGeometry(budget.vortexCount, currentPreset, seed),
       vortexMat
     );
-    snowPoints = new THREE.Points(
-      generateSnowAndStarsGeometry(
-        budget.snowCount,
-        budget.starfieldCount,
-        currentPreset,
-        seed
-      ),
-      snowMat
+    vortexPoints.frustumCulled = false;
+
+    starfieldPoints = new THREE.Points(
+      generateStarfieldGeometry(budget.starfieldCount, currentPreset, seed),
+      starfieldMat
     );
+    starfieldPoints.frustumCulled = false;
+    starfieldPoints.renderOrder = -50;
+
+    crystalSnowMesh = new THREE.Mesh(
+      generateCrystalSnowflakeGeometry(budget.snowCount, currentPreset, seed),
+      crystalSnowMat
+    );
+    crystalSnowMesh.frustumCulled = false;
+    crystalSnowMesh.renderOrder = 25;
 
     treeGroup.add(foliagePoints);
     treeGroup.add(ribbonPoints);
     vortexGroup.add(vortexPoints);
-    scene.add(snowPoints);
+    scene.add(starfieldPoints);
+    scene.add(crystalSnowMesh);
+
+    showcase.rebuildCapacity(budget.stagePointCount);
     syncRevealUniforms();
   }
 
   rebuildParticleLayers();
 
-  // Viewport, Manual Camera & Additive Gesture State (decoupled per UX review #9)
+  // Viewport, Manual Camera & Additive Gesture State
   let viewportWidth = canvas.clientWidth || 1280;
   let viewportHeight = canvas.clientHeight || 720;
   let baseFraming = computeCameraFraming(viewportWidth, viewportHeight, 38);
@@ -297,7 +360,6 @@ export function createScene(
   let currentZoomFactor = 1;
   let targetZoomFactor = 1;
 
-  // Additive gesture offsets (so losing hand only clears gesture offset without wiping manual angle!)
   let gestureActive = false;
   let gestureOrbitOwnedByManual = false;
   let gestureZoomOwnedByManual = false;
@@ -307,6 +369,10 @@ export function createScene(
   let targetGesturePolar = 0;
   let currentNebulaSpread = 0;
   let targetNebulaSpread = 0;
+  let currentWindX = 0;
+  let targetWindX = 0;
+  let currentWindY = 0;
+  let targetWindY = 0;
   let gestureLostAtMs: number | null = null;
 
   let interactionLocked = false;
@@ -329,10 +395,17 @@ export function createScene(
   }
 
   function updateCameraTransform(): void {
-    const dist = baseFraming.distance * currentZoomFactor;
-    const finalAzimuth = currentAzimuth + currentGestureAzimuth;
+    // While scattered into 5-scene selection/playback, keep framing steady near center
+    const scatterWeight = THREE.MathUtils.clamp(scatterState.scatterProgress, 0, 1);
+    const effectiveZoom = THREE.MathUtils.lerp(currentZoomFactor, 1.0, scatterWeight);
+    const dist = baseFraming.distance * effectiveZoom;
+    const finalAzimuth = (currentAzimuth + currentGestureAzimuth) * (1 - scatterWeight * 0.82);
     const finalPolar = THREE.MathUtils.clamp(
-      currentPolar + currentGesturePolar,
+      THREE.MathUtils.lerp(
+        currentPolar + currentGesturePolar,
+        baseFraming.polarRad,
+        scatterWeight * 0.75
+      ),
       MIN_POLAR_RAD,
       MAX_POLAR_RAD
     );
@@ -345,15 +418,21 @@ export function createScene(
       dist * sinP * Math.cos(finalAzimuth)
     );
     camera.lookAt(0, baseFraming.targetY, 0);
+    camera.updateMatrixWorld();
     starGroup.quaternion.copy(camera.quaternion);
   }
 
   function stepOrbitAndGesture(nowMs: number, dtSec: number): void {
-    if (!enableInteraction && !gestureActive && currentNebulaSpread < 0.001) {
+    if (
+      !enableInteraction &&
+      !gestureActive &&
+      currentNebulaSpread < 0.001 &&
+      Math.abs(currentWindX) < 0.001 &&
+      Math.abs(currentWindY) < 0.001
+    ) {
       return;
     }
 
-    // Manual auto-return after 2.2s idle ONLY when gesture is not actively steering
     if (
       !interactionLocked &&
       !gestureActive &&
@@ -366,7 +445,6 @@ export function createScene(
       targetZoomFactor = 1;
     }
 
-    // Gesture lost auto-decay after 2.2s clears only gesture offsets
     if (
       !gestureActive &&
       gestureLostAtMs !== null &&
@@ -375,6 +453,8 @@ export function createScene(
       targetGestureAzimuth = 0;
       targetGesturePolar = 0;
       targetNebulaSpread = 0;
+      targetWindX = 0;
+      targetWindY = 0;
     }
 
     const damping = 1 - Math.exp(-Math.min(0.1, dtSec) * 9.0);
@@ -385,10 +465,25 @@ export function createScene(
       (targetGestureAzimuth - currentGestureAzimuth) * damping;
     currentGesturePolar += (targetGesturePolar - currentGesturePolar) * damping;
     currentNebulaSpread += (targetNebulaSpread - currentNebulaSpread) * damping;
+    currentWindX += (targetWindX - currentWindX) * damping;
+    currentWindY += (targetWindY - currentWindY) * damping;
 
     foliageMat.uniforms["uNebulaSpread"]!.value = currentNebulaSpread;
     ribbonMat.uniforms["uNebulaSpread"]!.value = currentNebulaSpread;
     vortexMat.uniforms["uNebulaSpread"]!.value = currentNebulaSpread;
+
+    (foliageMat.uniforms["uWindOffset"]!.value as THREE.Vector2).set(
+      currentWindX,
+      currentWindY
+    );
+    (ribbonMat.uniforms["uWindOffset"]!.value as THREE.Vector2).set(
+      currentWindX,
+      currentWindY
+    );
+    (vortexMat.uniforms["uWindOffset"]!.value as THREE.Vector2).set(
+      currentWindX,
+      currentWindY
+    );
 
     const offsetNow = isCameraOffset();
     if (offsetNow !== wasOffsetReported) {
@@ -415,7 +510,8 @@ export function createScene(
     renderer.setPixelRatio(effectiveDpr);
     renderer.setSize(viewportWidth, viewportHeight, false);
 
-    camera.aspect = viewportWidth / viewportHeight;
+    const aspect = viewportWidth / viewportHeight;
+    camera.aspect = aspect;
     baseFraming = computeCameraFraming(viewportWidth, viewportHeight, 38);
     camera.fov = baseFraming.fovDeg;
     camera.updateProjectionMatrix();
@@ -426,15 +522,26 @@ export function createScene(
     }
 
     const scaleFactor = Math.max(0.75, Math.min(1.35, viewportHeight / 820));
+    // Clamp horizontal scatter radius slightly on narrow portrait phones so bouquets stay framed
+    const scatterAspectScale = aspect < 0.75 ? 0.72 : aspect < 1.0 ? 0.85 : 1.0;
+
+    auroraMat.uniforms["uAspect"]!.value = aspect;
+
     foliageMat.uniforms["uPixelRatio"]!.value = effectiveDpr;
     ribbonMat.uniforms["uPixelRatio"]!.value = effectiveDpr;
     vortexMat.uniforms["uPixelRatio"]!.value = effectiveDpr;
-    snowMat.uniforms["uPixelRatio"]!.value = effectiveDpr;
+    starfieldMat.uniforms["uPixelRatio"]!.value = effectiveDpr;
 
     foliageMat.uniforms["uScaleFactor"]!.value = scaleFactor;
     ribbonMat.uniforms["uScaleFactor"]!.value = scaleFactor;
     vortexMat.uniforms["uScaleFactor"]!.value = scaleFactor;
-    snowMat.uniforms["uScaleFactor"]!.value = scaleFactor;
+    starfieldMat.uniforms["uScaleFactor"]!.value = scaleFactor;
+
+    foliageMat.uniforms["uScatterAspectScale"]!.value = scatterAspectScale;
+    ribbonMat.uniforms["uScatterAspectScale"]!.value = scatterAspectScale;
+    vortexMat.uniforms["uScatterAspectScale"]!.value = scatterAspectScale;
+
+    showcase.setPixelRatioAndScale(effectiveDpr, scaleFactor);
 
     updateCameraTransform();
     if (firstFrameFired && !timeline.isPlaying()) {
@@ -492,17 +599,77 @@ export function createScene(
   function renderAt(seconds: number, nowMsForEffects?: number): void {
     if (contextLost || disposed) return;
 
-    const state = computeLoopState(seconds);
-    treeGroup.rotation.y = state.treeRotationY;
-    vortexGroup.rotation.y = state.vortexRotationY;
+    const safeSec = Number.isFinite(seconds) ? seconds : 0;
+    const state = computeLoopState(safeSec);
+    const sProgress = THREE.MathUtils.clamp(scatterState.scatterProgress, 0, 1);
+    const ripple = THREE.MathUtils.clamp(scatterState.reformRipple ?? 0, 0, 1);
+
+    // Slow down tree group rotation gracefully when scattered as ambient starfield
+    treeGroup.rotation.y = state.treeRotationY * (1 - sProgress * 0.65);
+    vortexGroup.rotation.y = state.vortexRotationY * (1 - sProgress * 0.65);
+
+    const showcaseMode = scatterState.showcase?.mode ?? "hidden";
+    const isFullShowcase =
+      showcaseMode === "expanding" ||
+      showcaseMode === "playing" ||
+      showcaseMode === "collecting";
+    const scatterDim = isFullShowcase
+      ? 0.34
+      : showcaseMode === "preview"
+        ? 0.66
+        : 1.0;
 
     foliageMat.uniforms["uPhase"]!.value = state.phase;
     ribbonMat.uniforms["uPhase"]!.value = state.phase;
     vortexMat.uniforms["uPhase"]!.value = state.phase;
-    snowMat.uniforms["uProgress"]!.value = state.progress;
-    snowMat.uniforms["uPhase"]!.value = state.phase;
 
-    // Stage 4 [0.90, 1.00]: topper star and corona share threshold so no glow floats early
+    foliageMat.uniforms["uScatter"]!.value = sProgress;
+    ribbonMat.uniforms["uScatter"]!.value = sProgress;
+    vortexMat.uniforms["uScatter"]!.value = sProgress;
+
+    foliageMat.uniforms["uScatterDim"]!.value = scatterDim;
+    ribbonMat.uniforms["uScatterDim"]!.value = scatterDim;
+    vortexMat.uniforms["uScatterDim"]!.value = scatterDim * (1 - sProgress * 0.25);
+
+    foliageMat.uniforms["uReformWave"]!.value = ripple;
+    ribbonMat.uniforms["uReformWave"]!.value = ripple;
+    vortexMat.uniforms["uReformWave"]!.value = ripple;
+
+    starfieldMat.uniforms["uPhase"]!.value = state.phase;
+    crystalSnowMat.uniforms["uProgress"]!.value = state.progress;
+    crystalSnowMat.uniforms["uTime"]!.value = safeSec;
+    auroraMat.uniforms["uTime"]!.value = safeSec;
+
+    updateCameraTransform();
+
+    // Update 5-scene showcase & sync aurora/snow modifiers
+    const showcaseEffects = showcase.update(
+      scatterState.showcase
+        ? { ...scatterState.showcase, ambientPhase: state.phase }
+        : {
+            mode: "hidden",
+            sceneId: "orbit",
+            localSeconds: 0,
+            expandProgress: 0,
+            collectProgress: 0,
+            ambientPhase: state.phase,
+          },
+      camera
+    );
+
+    // Show 5/5 collected orbiting emblems only when Christmas tree is formed
+    showcase.emblemsGroup.visible =
+      collectedSceneIds.size > 0 && sProgress < 0.08 && revealProgress > 0.85;
+
+    auroraMat.uniforms["uStageDim"]!.value = showcaseEffects.auroraStageDim;
+    auroraMat.uniforms["uAuroraBoost"]!.value =
+      showcaseEffects.auroraBoost +
+      (collectedSceneIds.size >= 5 ? 0.22 : 0) +
+      ripple * 0.35;
+    crystalSnowMat.uniforms["uCenterClear"]!.value =
+      showcaseEffects.snowCenterClear;
+
+    // Topper star descends toward guiding core during scatter, fading out cleanly when showcase appears
     const starReveal =
       revealProgress >= 0.9999
         ? 1
@@ -514,17 +681,24 @@ export function createScene(
       extraHaloBoost += updateCompletionPulse(nowMsForEffects);
     }
 
-    starGroup.visible = starReveal > 0.002;
-    starCoreMat.opacity = starReveal;
+    const showcaseStarFade =
+      showcaseMode === "hidden" ? 1 - sProgress * 0.35 : Math.max(0, 1 - sProgress * 1.4);
+    const effectiveStarOpacity = starReveal * showcaseStarFade;
+    starGroup.position.y = THREE.MathUtils.lerp(
+      getStarCenterY(),
+      2.75,
+      sProgress
+    );
+    starGroup.visible = effectiveStarOpacity > 0.004;
+    starCoreMat.opacity = effectiveStarOpacity;
     const baseScale = 0.97 + (state.starPulse - 0.94) * 0.6;
-    const revealScale = 0.15 + 0.85 * starReveal;
+    const revealScale = (0.15 + 0.85 * starReveal) * (1 - sProgress * 0.32);
     starGroup.scale.setScalar(
-      baseScale * revealScale * (1 + extraHaloBoost * 0.18)
+      Math.max(0.01, baseScale * revealScale * (1 + extraHaloBoost * 0.18))
     );
     starHaloMat.uniforms["uIntensity"]!.value =
-      (state.starPulse + extraHaloBoost) * starReveal;
+      (state.starPulse + extraHaloBoost) * effectiveStarOpacity;
 
-    updateCameraTransform();
     renderer.render(scene, camera);
 
     if (!firstFrameFired) {
@@ -558,6 +732,8 @@ export function createScene(
       timeline.isPlaying() ||
       gestureActive ||
       wasOffsetReported ||
+      scatterState.scatterProgress > 0 ||
+      (scatterState.reformRipple ?? 0) > 0 ||
       sparkBurstStartMs !== null ||
       completionPulseStartMs !== null ||
       !firstFrameFired
@@ -567,7 +743,9 @@ export function createScene(
   }
 
   const onPointerDown = (e: PointerEvent): void => {
-    if (!enableInteraction || interactionLocked) return;
+    if (!enableInteraction || interactionLocked || scatterState.scatterProgress > 0.05) {
+      return;
+    }
     canvas.setPointerCapture(e.pointerId);
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     lastManualEndMs = null;
@@ -590,7 +768,9 @@ export function createScene(
   };
 
   const onPointerMove = (e: PointerEvent): void => {
-    if (!enableInteraction || interactionLocked) return;
+    if (!enableInteraction || interactionLocked || scatterState.scatterProgress > 0.05) {
+      return;
+    }
     const prev = activePointers.get(e.pointerId);
     if (!prev) return;
 
@@ -607,7 +787,6 @@ export function createScene(
         ) > 5
       ) {
         if (!draggedDuringGesture) {
-          // Absorb current gesture offset into manual base cleanly on takeover
           currentAzimuth += currentGestureAzimuth;
           targetAzimuth = currentAzimuth;
           currentGestureAzimuth = 0;
@@ -685,7 +864,9 @@ export function createScene(
   };
 
   const onWheel = (e: WheelEvent): void => {
-    if (!enableInteraction || interactionLocked) return;
+    if (!enableInteraction || interactionLocked || scatterState.scatterProgress > 0.05) {
+      return;
+    }
     e.preventDefault();
     gestureZoomOwnedByManual = true;
     options.onManualCameraTakeover?.("zoom");
@@ -704,7 +885,9 @@ export function createScene(
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (!enableInteraction || interactionLocked) return;
+    if (!enableInteraction || interactionLocked || scatterState.scatterProgress > 0.05) {
+      return;
+    }
     let handled = true;
     switch (e.key) {
       case "ArrowLeft":
@@ -788,6 +971,25 @@ export function createScene(
     }
   }
 
+  function setScatterState(next: ScatterStageInput): void {
+    scatterState = {
+      scatterProgress: THREE.MathUtils.clamp(next.scatterProgress, 0, 1),
+      reformRipple: THREE.MathUtils.clamp(next.reformRipple ?? 0, 0, 1),
+      showcase: next.showcase,
+    };
+    if (!timeline.isPlaying()) {
+      renderAt(timeline.getSeconds());
+    }
+  }
+
+  function setCollectedScenes(sceneIds: Iterable<ShowcaseSceneId>): void {
+    collectedSceneIds = new Set(sceneIds);
+    showcase.setCollectedScenes(collectedSceneIds);
+    if (!timeline.isPlaying()) {
+      renderAt(timeline.getSeconds());
+    }
+  }
+
   function setGestureInput(input: GestureSceneInput): void {
     const prevActive = gestureActive;
     gestureActive = input.active;
@@ -795,18 +997,22 @@ export function createScene(
     if (!input.active) {
       if (prevActive) {
         gestureLostAtMs = performance.now();
-        // Hand leaving and re-entering releases manual lock next time hand enters
         gestureOrbitOwnedByManual = false;
         gestureZoomOwnedByManual = false;
       }
       targetNebulaSpread = 0;
+      targetWindX = 0;
+      targetWindY = 0;
       return;
     }
 
     gestureLostAtMs = null;
 
-    if (input.visualScale !== undefined && !gestureZoomOwnedByManual) {
-      // Larger visualScale => smaller camera distance factor
+    if (
+      input.visualScale !== undefined &&
+      !gestureZoomOwnedByManual &&
+      scatterState.scatterProgress < 0.02
+    ) {
       const clampedScale = THREE.MathUtils.clamp(input.visualScale, 0.64, 1.45);
       targetZoomFactor = THREE.MathUtils.clamp(
         1 / clampedScale,
@@ -832,6 +1038,8 @@ export function createScene(
       }
     }
 
+    targetWindX = THREE.MathUtils.clamp(input.windX ?? 0, -1, 1) * 0.48;
+    targetWindY = THREE.MathUtils.clamp(input.windY ?? 0, -1, 1) * 0.36;
     targetNebulaSpread = THREE.MathUtils.clamp(input.nebulaSpread ?? 0, 0, 1);
   }
 
@@ -839,7 +1047,22 @@ export function createScene(
     if (currentPreset.id === presetId) return;
     currentPreset = TREE_PRESETS[presetId];
     renderer.setClearColor(new THREE.Color(currentPreset.backgroundHex), 1);
-    scene.fog = new THREE.FogExp2(currentPreset.backgroundHex, 0.022);
+
+    auroraMat.uniforms["uSkyTop"]!.value.set(currentPreset.auroraSkyTopHex);
+    auroraMat.uniforms["uSkyMid"]!.value.set(currentPreset.backgroundHex);
+    auroraMat.uniforms["uSkyHorizon"]!.value.set(
+      currentPreset.auroraSkyHorizonHex
+    );
+    auroraMat.uniforms["uAuroraPrimary"]!.value.set(
+      currentPreset.auroraBandPrimaryHex
+    );
+    auroraMat.uniforms["uAuroraSecondary"]!.value.set(
+      currentPreset.auroraBandSecondaryHex
+    );
+    auroraMat.uniforms["uAuroraAccent"]!.value.set(
+      currentPreset.auroraBandAccentHex
+    );
+
     starCoreMat.color.set(currentPreset.starCoreHex);
     starHaloMat.uniforms["uCoreColor"]!.value.set(currentPreset.starCoreHex);
     starHaloMat.uniforms["uCoronaColor"]!.value.set(
@@ -849,6 +1072,8 @@ export function createScene(
     ribbonMat.uniforms["uCrestColor"]!.value.set(currentPreset.ribbonCoreHex);
     vortexMat.uniforms["uCrestColor"]!.value.set(currentPreset.starCoronaHex);
     sparkMat.color.set(currentPreset.starCoronaHex);
+    showcase.setPreset(currentPreset);
+
     rebuildParticleLayers();
     renderAt(timeline.getSeconds());
   }
@@ -936,18 +1161,23 @@ export function createScene(
     foliagePoints?.geometry.dispose();
     ribbonPoints?.geometry.dispose();
     vortexPoints?.geometry.dispose();
-    snowPoints?.geometry.dispose();
+    starfieldPoints?.geometry.dispose();
+    crystalSnowMesh?.geometry.dispose();
+    auroraGeo.dispose();
     sparkGeo.dispose();
     starGeometry.dispose();
     haloGeo.dispose();
 
+    auroraMat.dispose();
     foliageMat.dispose();
     ribbonMat.dispose();
     vortexMat.dispose();
-    snowMat.dispose();
+    starfieldMat.dispose();
+    crystalSnowMat.dispose();
     sparkMat.dispose();
     starCoreMat.dispose();
     starHaloMat.dispose();
+    showcase.dispose();
     renderer.dispose();
   }
 
@@ -964,6 +1194,9 @@ export function createScene(
     setRevealProgress,
     getRevealProgress: () => revealProgress,
     setGestureInput,
+    setScatterState,
+    getScatterProgress: () => scatterState.scatterProgress,
+    setCollectedScenes,
     setPreset,
     getPreset: () => currentPreset,
     setQuality,

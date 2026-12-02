@@ -157,12 +157,12 @@ export function validateMessage(raw: string): FieldValidationResult {
       errorMessage: "请填写祝福内容",
     };
   }
-  if (count > 120) {
+  if (count > 160) {
     return {
       valid: false,
       normalized: cleaned,
       count,
-      errorMessage: "祝福内容最多 120 个字符",
+      errorMessage: "祝福内容最多 160 个字符",
     };
   }
   const lineCount = cleaned.split("\n").length;

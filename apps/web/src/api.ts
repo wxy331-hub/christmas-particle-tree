@@ -107,10 +107,38 @@ async function requestWithTimeout<T>(
   }
 }
 
+export interface ShareConfigResponse {
+  publicShareOrigin: string | null;
+  shareProtocol: string;
+  maxShareUrlLength: number;
+}
+
+export async function fetchShareConfig(): Promise<ShareConfigResponse | null> {
+  try {
+    return await requestWithTimeout<ShareConfigResponse>(
+      "/api/share-config",
+      { method: "GET" },
+      2200
+    );
+  } catch {
+    return null;
+  }
+}
+
 export async function createWishCard(
   payload: CardDraftInput
-): Promise<{ card: WishCardRecord; sharePath: string }> {
-  return requestWithTimeout<{ card: WishCardRecord; sharePath: string }>(
+): Promise<{
+  card: WishCardRecord;
+  sharePath: string;
+  shareHash?: string;
+  publicShareUrl?: string | null;
+}> {
+  return requestWithTimeout<{
+    card: WishCardRecord;
+    sharePath: string;
+    shareHash?: string;
+    publicShareUrl?: string | null;
+  }>(
     "/api/cards",
     {
       method: "POST",
@@ -118,7 +146,8 @@ export async function createWishCard(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
-    }
+    },
+    3500
   );
 }
 

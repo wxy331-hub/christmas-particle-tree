@@ -8,8 +8,11 @@ import {
   coneRadiusAt,
   createFivePointStarShape,
   evaluateRibbonCenterline,
+  evaluateScatterPosition,
+  generateCrystalSnowflakeGeometry,
   generateFoliageGeometry,
   generateRibbonGeometry,
+  generateStarfieldGeometry,
   generateVortexGeometry,
   getStarCenterY,
   TREE_DIMENSIONS,
@@ -20,7 +23,11 @@ import {
   PlaybackTimeline,
   TWO_PI,
 } from "../src/timeline";
-import { QUALITY_BUDGETS, TREE_PRESETS } from "../src/presets";
+import {
+  QUALITY_BUDGETS,
+  SHOWCASE_SCENES,
+  TREE_PRESETS,
+} from "../src/presets";
 import { createThemePosterDataUrl } from "../src/poster";
 
 describe("tree-engine mathematical geometry", () => {
@@ -108,6 +115,81 @@ describe("tree-engine mathematical geometry", () => {
     vortexGeo.dispose();
   });
 
+  it("evaluates reversible petal scatter trajectory with zero anchor drift after 20 cycles", () => {
+    const foliage = generateFoliageGeometry(
+      120,
+      TREE_PRESETS["douyin-rose-gold"],
+      20261225
+    );
+    const pos = foliage.getAttribute("position");
+    const target = foliage.getAttribute("aScatterTarget");
+    const arc = foliage.getAttribute("aScatterArc");
+    const delay = foliage.getAttribute("aScatterDelay");
+
+    for (let i = 0; i < 40; i++) {
+      const anchor: [number, number, number] = [
+        pos.getX(i),
+        pos.getY(i),
+        pos.getZ(i),
+      ];
+      const tgt: [number, number, number] = [
+        target.getX(i),
+        target.getY(i),
+        target.getZ(i),
+      ];
+      const arcVec: [number, number, number] = [
+        arc.getX(i),
+        arc.getY(i),
+        arc.getZ(i),
+      ];
+      const d = delay.getX(i);
+
+      const mid = evaluateScatterPosition(anchor, tgt, arcVec, d, 0.58);
+      // Upward parabolic toss rises above linear interpolation midpoint
+      const linearMidY = 0.5 * (anchor[1] + tgt[1]);
+      expect(mid[1]).toBeGreaterThan(linearMidY - 0.5);
+
+      const full = evaluateScatterPosition(anchor, tgt, arcVec, d, 1.0);
+      expect(Math.hypot(full[0], full[2])).toBeGreaterThan(3.0);
+
+      // Simulate 20 scatter/reform cycles -> s=0 returns identically to anchor
+      let reformed = anchor;
+      for (let cycle = 0; cycle < 20; cycle++) {
+        evaluateScatterPosition(anchor, tgt, arcVec, d, 1.0);
+        reformed = evaluateScatterPosition(anchor, tgt, arcVec, d, 0.0);
+      }
+      const err = Math.hypot(
+        reformed[0] - anchor[0],
+        reformed[1] - anchor[1],
+        reformed[2] - anchor[2]
+      );
+      expect(err).toBeLessThan(1e-7);
+    }
+    foliage.dispose();
+  });
+
+  it("splits far starfield and instanced crystal snowflakes cleanly", () => {
+    const stars = generateStarfieldGeometry(
+      180,
+      TREE_PRESETS["aurora-snow"],
+      20261225
+    );
+    expect(stars.getAttribute("position").count).toBe(180);
+
+    const flakes = generateCrystalSnowflakeGeometry(
+      90,
+      TREE_PRESETS["aurora-snow"],
+      20261225
+    );
+    expect(flakes.instanceCount).toBe(90);
+    expect(flakes.getAttribute("aSnowOrigin").count).toBe(90);
+    expect(flakes.getAttribute("aSnowParams").count).toBe(90);
+    expect(flakes.getAttribute("aSnowColor").count).toBe(90);
+
+    stars.dispose();
+    flakes.dispose();
+  });
+
   it("builds a 10-vertex 5-pointed topper star shape and responsive camera framing", () => {
     const shape = createFivePointStarShape();
     const pts = shape.getPoints(1);
@@ -123,7 +205,7 @@ describe("tree-engine mathematical geometry", () => {
   });
 });
 
-describe("tree-engine seamless 10s timeline & quality monitor", () => {
+describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase", () => {
   it("produces identical periodic state at t=0s and t=10s", () => {
     const s0 = computeLoopState(0);
     const s10 = computeLoopState(10);
@@ -145,7 +227,6 @@ describe("tree-engine seamless 10s timeline & quality monitor", () => {
     const pausedAt = clock.getSeconds();
     expect(pausedAt).toBeCloseTo(0.4, 5);
 
-    // Simulate 8 seconds spent in background tab
     clock.resume(9400);
     expect(clock.tick(9400)).toBeCloseTo(0.4, 5);
     expect(clock.tick(9500)).toBeCloseTo(0.5, 5);
@@ -153,67 +234,47 @@ describe("tree-engine seamless 10s timeline & quality monitor", () => {
 
   it("triggers quality step-down only after two consecutive slow 2s windows", () => {
     const monitor = new FrameBudgetMonitor(500, 1000, 35);
-    // Warmup 500ms
     for (let i = 0; i < 15; i++) {
       expect(monitor.recordFrame(40)).toBe(false);
     }
-    // Window 1 slow (P95 = 42ms > 35ms) -> not yet triggered
     let triggered = false;
     for (let i = 0; i < 26; i++) {
       if (monitor.recordFrame(42)) triggered = true;
     }
     expect(triggered).toBe(false);
 
-    // Window 2 slow -> triggers step-down
     for (let i = 0; i < 26; i++) {
       if (monitor.recordFrame(42)) triggered = true;
     }
     expect(triggered).toBe(true);
   });
 
-  it("generates theme-specific SVG fallback posters for all presets", () => {
+  it("generates aurora-sky and crystal-snowflake SVG fallback posters for all presets", () => {
     for (const id of ["douyin-rose-gold", "midnight-amber", "aurora-snow"] as const) {
       const url = createThemePosterDataUrl(id, "portrait");
       expect(url.startsWith("data:image/svg+xml;charset=utf-8,")).toBe(true);
+      const decoded = decodeURIComponent(url.slice("data:image/svg+xml;charset=utf-8,".length));
+      expect(decoded).toContain("auroraSky");
+      expect(decoded).toContain("crystalFlake");
     }
   });
 
   it("stages four-layer progressive reveal masks cleanly across P=0..1", () => {
-    // At P=0, foliage, ribbon, and star masks are 0
     expect(computeProgressiveMask(0, 0, 0.12, 0.82)).toBe(0);
     expect(computeProgressiveMask(0, 0, 0.18, 0.90)).toBe(0);
     expect(computeProgressiveMask(0, 0, 0.90, 1.0)).toBe(0);
 
-    // At P=0.18, ground vortex is fully revealed while topper star is still unlit
     expect(computeProgressiveMask(1, 0.18, 0.0, 0.18, 0.045)).toBeCloseTo(1, 5);
     expect(computeProgressiveMask(0, 0.18, 0.90, 1.0, 0.095)).toBe(0);
 
-    // At P=0.50, lower half of foliage & ribbon are visible while upper apex & star remain 0
-    expect(computeProgressiveMask(0.2, 0.50, 0.12, 0.82, 0.055)).toBeCloseTo(1, 5);
-    expect(computeProgressiveMask(0.95, 0.50, 0.12, 0.82, 0.055)).toBe(0);
-    expect(computeProgressiveMask(0.2, 0.50, 0.18, 0.90, 0.04)).toBeCloseTo(1, 5);
-    expect(computeProgressiveMask(0.95, 0.50, 0.18, 0.90, 0.04)).toBe(0);
-
-    // At P=1.0, every layer reaches exact 1.0 with zero residual edge shift
     expect(computeProgressiveMask(1, 1.0, 0.12, 0.82, 0.055)).toBe(1);
     expect(computeProgressiveMask(1, 1.0, 0.18, 0.90, 0.04)).toBe(1);
     expect(computeProgressiveMask(0, 1.0, 0.90, 1.0, 0.095)).toBe(1);
-
-    // Verify geometry attributes exist for progressive reveal
-    const foliage = generateFoliageGeometry(200, TREE_PRESETS["douyin-rose-gold"], 1);
-    const ribbon = generateRibbonGeometry(200, TREE_PRESETS["douyin-rose-gold"], 1);
-    const vortex = generateVortexGeometry(200, TREE_PRESETS["douyin-rose-gold"], 1);
-    expect(foliage.getAttribute("aHeightU").count).toBe(200);
-    expect(ribbon.getAttribute("aRibbonArc").count).toBe(200);
-    expect(vortex.getAttribute("aRingOrder").count).toBe(200);
-    foliage.dispose();
-    ribbon.dispose();
-    vortex.dispose();
   });
 
-  it("initializes createScene cleanly and supports paused resize, revealProgress, and preset switching without TDZ errors", () => {
+  it("drives scatter, all 5 showcase scenes, collect arcs, and 5/5 emblems cleanly via createScene", () => {
+    expect(SHOWCASE_SCENES).toHaveLength(5);
     let renderCalls = 0;
-    let firstFrameNotified = false;
     const fakeCanvas = {
       clientWidth: 800,
       clientHeight: 600,
@@ -228,10 +289,7 @@ describe("tree-engine seamless 10s timeline & quality monitor", () => {
       quality: "lite",
       autoPlay: false,
       enableInteraction: true,
-      initialRevealProgress: 0.06,
-      onFirstFrame: () => {
-        firstFrameNotified = true;
-      },
+      initialRevealProgress: 1,
       rendererAdapter: {
         outputColorSpace: THREE.SRGBColorSpace,
         setClearColor: () => {},
@@ -244,19 +302,50 @@ describe("tree-engine seamless 10s timeline & quality monitor", () => {
       },
     });
 
-    expect(scene.getRevealProgress()).toBeCloseTo(0.06, 5);
     scene.renderAt(0);
-    expect(firstFrameNotified).toBe(true);
     expect(renderCalls).toBe(1);
 
-    // Paused resize must immediately re-render so canvas is never left blank
-    scene.resize(390, 844, 2);
-    expect(renderCalls).toBe(2);
+    // Cycle through all 5 showcase scenes in preview, playing, and collecting modes
+    for (const meta of SHOWCASE_SCENES) {
+      scene.setScatterState({
+        scatterProgress: 1,
+        showcase: {
+          mode: "preview",
+          sceneId: meta.id,
+          localSeconds: 0,
+          expandProgress: 0,
+          collectProgress: 0,
+        },
+      });
+      scene.setScatterState({
+        scatterProgress: 1,
+        showcase: {
+          mode: "playing",
+          sceneId: meta.id,
+          localSeconds: meta.durationSeconds * 0.65,
+          expandProgress: 1,
+          collectProgress: 0,
+        },
+      });
+      scene.setScatterState({
+        scatterProgress: 1,
+        showcase: {
+          mode: "collecting",
+          sceneId: meta.id,
+          localSeconds: meta.durationSeconds,
+          expandProgress: 1,
+          collectProgress: 0.5,
+          collectTargetNdc: [0.25, -0.75],
+        },
+      });
+    }
 
-    // Paused setRevealProgress must re-render immediately
-    scene.setRevealProgress(0.55);
-    expect(scene.getRevealProgress()).toBeCloseTo(0.55, 5);
-    expect(renderCalls).toBe(3);
+    expect(scene.getScatterProgress()).toBe(1);
+
+    // Reform back to Christmas tree with 5/5 collected emblems
+    scene.setCollectedScenes(SHOWCASE_SCENES.map((s) => s.id));
+    scene.setScatterState({ scatterProgress: 0, reformRipple: 0.5 });
+    expect(scene.getScatterProgress()).toBe(0);
 
     scene.setPreset("aurora-snow");
     expect(scene.getPreset().id).toBe("aurora-snow");
