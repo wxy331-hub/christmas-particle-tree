@@ -48,6 +48,8 @@ describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machin
     });
 
     expect(normalizePublicShareOrigin("http://localhost:5173")).toBeNull();
+    expect(normalizePublicShareOrigin("https://localhost./")).toBeNull();
+    expect(normalizePublicShareOrigin("https://[::]/")).toBeNull();
     expect(normalizePublicShareOrigin("https://192.168.1.5/card")).toBeNull();
     expect(
       normalizePublicShareOrigin(

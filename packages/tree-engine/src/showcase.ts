@@ -27,8 +27,10 @@ export interface ShowcaseRenderParams {
   collectProgress: number;
   /** Normalized viewport target [ndcX, ndcY] in [-1, 1] for badge slot landing */
   collectTargetNdc?: readonly [number, number];
-  /** Ambient loop phase for gentle preview animation */
+  /** Ambient loop phase for 10s tree emblems */
   ambientPhase: number;
+  /** Unwrapped elapsed seconds for continuous preview motion without 10s wrap jump */
+  previewSeconds?: number;
   /** Reduced-motion preference dampens rapid camera/tunnel sweeps */
   reducedMotion?: boolean;
 }
@@ -955,7 +957,8 @@ export function createShowcaseController(
     const meta = getShowcaseSceneMeta(params.sceneId);
     const isPreview = params.mode === "preview";
     const t = isPreview
-      ? (params.ambientPhase / TWO_PI) * meta.durationSeconds
+      ? (params.previewSeconds ?? (params.ambientPhase / TWO_PI) * meta.durationSeconds) %
+        meta.durationSeconds
       : Math.min(meta.durationSeconds, Math.max(0, params.localSeconds));
 
     // Reset transforms before per-scene pose
@@ -1083,7 +1086,8 @@ export function createShowcaseController(
       }
       koiPosAttr.needsUpdate = true;
 
-      // 10..13.5s umbrella tilts & floats upward while trailing S-cloud stays visible for badge condensation
+      // Continuous base turntable angle + smooth ascent tilt & trailing S-cloud in 10..13.5s
+      group.rotation.y = t * 0.22;
       if (!isPreview && !params.reducedMotion && t > 9.6) {
         const lift = THREE.MathUtils.smoothstep(t, 10.0, 13.5);
         group.position.y = STAGE_CENTER_Y + lift * 2.35;
@@ -1091,8 +1095,6 @@ export function createShowcaseController(
         group.rotation.x = lift * 0.18;
         stageMat.uniforms["uAscentCloud"]!.value =
           THREE.MathUtils.smoothstep(t, 9.8, 11.4) * 0.88;
-      } else {
-        group.rotation.y = t * 0.22;
       }
     } else if (params.sceneId === "heart") {
       const fadeIn = isPreview ? 1 : THREE.MathUtils.smoothstep(t, 0.05, 1.9);

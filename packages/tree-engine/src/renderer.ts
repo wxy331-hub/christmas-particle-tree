@@ -61,7 +61,7 @@ export interface ScatterStageInput {
   /** 0..1 golden convergence ripple sweeping tree upon full reform */
   reformRipple?: number;
   /** Optional 5-scene showcase state */
-  showcase?: Omit<ShowcaseRenderParams, "ambientPhase">;
+  showcase?: Omit<ShowcaseRenderParams, "ambientPhase" | "previewSeconds">;
 }
 
 export interface RendererAdapter {
@@ -234,6 +234,7 @@ export function createScene(
     scatterProgress: 0,
     reformRipple: 0,
   };
+  let scatterDirty = false;
   let collectedSceneIds = new Set<ShowcaseSceneId>();
 
   function syncRevealUniforms(): void {
@@ -598,15 +599,16 @@ export function createScene(
 
   function renderAt(seconds: number, nowMsForEffects?: number): void {
     if (contextLost || disposed) return;
+    scatterDirty = false;
 
     const safeSec = Number.isFinite(seconds) ? seconds : 0;
     const state = computeLoopState(safeSec);
     const sProgress = THREE.MathUtils.clamp(scatterState.scatterProgress, 0, 1);
     const ripple = THREE.MathUtils.clamp(scatterState.reformRipple ?? 0, 0, 1);
 
-    // Slow down tree group rotation gracefully when scattered as ambient starfield
-    treeGroup.rotation.y = state.treeRotationY * (1 - sProgress * 0.65);
-    vortexGroup.rotation.y = state.vortexRotationY * (1 - sProgress * 0.65);
+    // Full integer turn per 10s ensures seamless continuity across 9.999s -> 0.000s wrap even while scattered
+    treeGroup.rotation.y = state.treeRotationY;
+    vortexGroup.rotation.y = state.vortexRotationY;
 
     const showcaseMode = scatterState.showcase?.mode ?? "hidden";
     const isFullShowcase =
@@ -645,7 +647,11 @@ export function createScene(
     // Update 5-scene showcase & sync aurora/snow modifiers
     const showcaseEffects = showcase.update(
       scatterState.showcase
-        ? { ...scatterState.showcase, ambientPhase: state.phase }
+        ? {
+            ...scatterState.showcase,
+            ambientPhase: state.phase,
+            previewSeconds: Math.max(0, safeSec),
+          }
         : {
             mode: "hidden",
             sceneId: "orbit",
@@ -653,6 +659,7 @@ export function createScene(
             expandProgress: 0,
             collectProgress: 0,
             ambientPhase: state.phase,
+            previewSeconds: 0,
           },
       camera
     );
@@ -730,10 +737,9 @@ export function createScene(
 
     if (
       timeline.isPlaying() ||
+      scatterDirty ||
       gestureActive ||
       wasOffsetReported ||
-      scatterState.scatterProgress > 0 ||
-      (scatterState.reformRipple ?? 0) > 0 ||
       sparkBurstStartMs !== null ||
       completionPulseStartMs !== null ||
       !firstFrameFired
@@ -977,7 +983,9 @@ export function createScene(
       reformRipple: THREE.MathUtils.clamp(next.reformRipple ?? 0, 0, 1),
       showcase: next.showcase,
     };
-    if (!timeline.isPlaying()) {
+    scatterDirty = true;
+    // When animationLoop is not running (e.g. headless tests), render synchronously; otherwise let RAF render once
+    if (rafId === null && !timeline.isPlaying()) {
       renderAt(timeline.getSeconds());
     }
   }

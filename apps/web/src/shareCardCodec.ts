@@ -94,18 +94,22 @@ export function encodeShareCardHash(
 }
 
 export function isLocalOrPrivateHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase();
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.$/, "");
   if (
     !host ||
     host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
-    host === "[::1]" ||
     host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1" ||
     host.endsWith(".local")
   ) {
     return true;
   }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
   if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
   if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
   const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
@@ -317,11 +321,11 @@ export function decodeShareCardHash(rawHashOrUrl: string): DecodedShareCardResul
     typeof obj["id"] !== "string" ||
     !CARD_ID_REGEX.test(obj["id"]) ||
     !isPresetId(obj["presetId"]) ||
-    (obj["revealMode"] !== undefined && !isRevealMode(obj["revealMode"])) ||
+    !isRevealMode(obj["revealMode"]) ||
+    typeof obj["headline"] !== "string" ||
     typeof obj["recipient"] !== "string" ||
     typeof obj["message"] !== "string" ||
-    (obj["headline"] !== undefined && typeof obj["headline"] !== "string") ||
-    (obj["sender"] !== undefined && typeof obj["sender"] !== "string")
+    typeof obj["sender"] !== "string"
   ) {
     return {
       kind: "invalid",
@@ -331,11 +335,11 @@ export function decodeShareCardHash(rawHashOrUrl: string): DecodedShareCardResul
 
   const draftCheck = validateFullDraft({
     presetId: obj["presetId"],
-    revealMode: isRevealMode(obj["revealMode"]) ? obj["revealMode"] : "instant",
-    headline: typeof obj["headline"] === "string" ? obj["headline"] : "",
+    revealMode: obj["revealMode"],
+    headline: obj["headline"],
     recipient: obj["recipient"],
     message: obj["message"],
-    sender: typeof obj["sender"] === "string" ? obj["sender"] : "",
+    sender: obj["sender"],
   });
 
   if (!draftCheck.valid) {
@@ -433,8 +437,9 @@ export function markSceneCollected(
 
   try {
     const all = readStoredMap();
+    // Delete first so re-insertion moves updated card key to the MRU tail
+    delete all[key];
     all[key] = [...current];
-    // Cap stored card keys to 60 most recent entries
     const entries = Object.entries(all).slice(-60);
     window.localStorage.setItem(
       COLLECTION_STORAGE_KEY,

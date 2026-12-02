@@ -17,7 +17,7 @@
     </style>
     <script>
       if (
-        /^\/c\/[^/?#]+\/?$/.test(window.location.pathname) ||
+        /\/c\/[^/?#]+\/?$/.test(window.location.pathname) ||
         window.location.hash.startsWith("#card=")
       ) {
         document.documentElement.classList.add("is-card-route-booting");

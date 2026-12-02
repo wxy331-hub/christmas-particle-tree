@@ -114,9 +114,11 @@ export function createAuroraSkyMaterial(
 
       varying vec2 vUv;
 
-      float curtainWave(vec2 uv, float harmonic, float freq, float offset) {
-        float x = uv.x * freq + uPhase * harmonic + offset;
-        return sin(x) * 0.55 + sin(x * 2.13 - uPhase * harmonic) * 0.30 + cos(x * 3.7 + offset) * 0.15;
+      float curtainWave(vec2 uv, float h1, float h2, float freq, float offset) {
+        float sx = uv.x * freq + offset;
+        return sin(sx + uPhase * h1) * 0.55 +
+               sin(sx * 2.13 - uPhase * h2) * 0.30 +
+               cos(sx * 3.7 + uPhase * h1) * 0.15;
       }
 
       void main() {
@@ -129,17 +131,17 @@ export function createAuroraSkyMaterial(
         sky += uAuroraPrimary * horizonGlow * 0.45;
 
         vec2 p = vec2((vUv.x - 0.5) * max(0.82, min(1.45, uAspect)), vUv.y);
-        float arch1 = 0.64 + 0.09 * curtainWave(p, 1.0, 3.2, 0.4) - p.x * p.x * 0.12;
+        float arch1 = 0.64 + 0.09 * curtainWave(p, 1.0, 2.0, 3.2, 0.4) - p.x * p.x * 0.12;
         float dist1 = h - arch1;
         float band1 = smoothstep(-0.09, 0.015, dist1) * exp(-max(0.0, dist1) * 5.8);
         float striations1 = 0.62 + 0.38 * sin(p.x * 26.0 + sin(h * 9.0 + uPhase) * 2.2 - uPhase * 2.0);
 
-        float arch2 = 0.74 + 0.08 * curtainWave(p, -1.0, 2.6, 2.1) + p.x * 0.05;
+        float arch2 = 0.74 + 0.08 * curtainWave(p, -1.0, -2.0, 2.6, 2.1) + p.x * p.x * 0.05;
         float dist2 = h - arch2;
         float band2 = smoothstep(-0.11, 0.02, dist2) * exp(-max(0.0, dist2) * 5.0);
         float striations2 = 0.65 + 0.35 * cos(p.x * 19.0 - uPhase + h * 6.0);
 
-        float arch3 = 0.50 + 0.07 * curtainWave(p, 1.0, 4.1, 4.2);
+        float arch3 = 0.50 + 0.07 * curtainWave(p, 1.0, 1.0, 4.1, 4.2);
         float wingMask = smoothstep(0.12, 0.48, abs(p.x));
         float dist3 = h - arch3;
         float band3 = smoothstep(-0.08, 0.02, dist3) * exp(-max(0.0, dist3) * 6.5) * wingMask;

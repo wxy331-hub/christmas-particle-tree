@@ -1034,8 +1034,13 @@ dialog::backdrop {
 
 /* Five-Scene Showcase HUD, Gallery Tabs, Gesture Hint & Toast */
 .stage.is-showcase-open .wish-panel,
-.stage.is-showcase-open .seal-panel,
-.stage.is-showcase-open .gesture-stage-panel {
+.stage.is-showcase-open .seal-panel {
+  display: none !important;
+}
+
+.stage.is-showcase-open .stage-panel-top,
+.stage.is-showcase-open .reveal-slider,
+.stage.is-showcase-open #btn-auto-grow {
   display: none !important;
 }
 

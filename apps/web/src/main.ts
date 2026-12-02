@@ -402,11 +402,14 @@ const gallerySlotButtons = new Map<ShowcaseSceneId, HTMLButtonElement>();
 let currentGestureArmed = false;
 let currentGestureReturnLock = false;
 let lastGestureHintText = "";
+let showcaseDirty = false;
+let routeNavSeq = 0;
 
 const gestureRecognizer = new ShowcaseGestureRecognizer();
 
 const experienceMachine = new FiveSceneExperienceMachine({
   onPhaseChange: (nextPhase, prevPhase) => {
+    showcaseDirty = true;
     if (nextPhase === "SELECT" && prevPhase === "SCATTER") {
       gestureRecognizer.notifyEnteredSelectFromScatter();
     } else if (nextPhase === "TREE") {
@@ -470,6 +473,7 @@ function buildGalleryDockSlots(): void {
         return;
       }
       if (experienceMachine.selectByIndex(idx)) {
+        showcaseDirty = true;
         syncShowcaseHudUI(true);
       }
     });
@@ -521,6 +525,7 @@ function syncShowcaseHudUI(scrollTabIntoView = false): void {
   );
 
   btnOpenShowcase.hidden = phase !== "TREE" || webglDegraded;
+  btnOpenGrowth.hidden = webglDegraded || phase !== "TREE";
 
   if (!inShowcase || isUiHidden || webglDegraded) {
     showcaseHudEl.hidden = true;
@@ -780,7 +785,7 @@ function setStagePanelOpen(open: boolean): void {
     return;
   }
   btnOpenGesture.hidden = false;
-  btnOpenGrowth.hidden = false;
+  btnOpenGrowth.hidden = experienceMachine.getPhase() !== "TREE";
   gestureStagePanelEl.hidden = !open;
   btnOpenGesture.setAttribute("aria-expanded", open ? "true" : "false");
   btnOpenGrowth.setAttribute("aria-expanded", open ? "true" : "false");
@@ -1108,6 +1113,7 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
         case "wave-next": {
           const nextId = experienceMachine.stepSelection(1);
           if (nextId) {
+            showcaseDirty = true;
             syncShowcaseHudUI(true);
             announcePolite(`已选中 ${getShowcaseSceneMeta(nextId).title}`);
           }
@@ -1116,6 +1122,7 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
         case "wave-prev": {
           const prevId = experienceMachine.stepSelection(-1);
           if (prevId) {
+            showcaseDirty = true;
             syncShowcaseHudUI(true);
             announcePolite(`已选中 ${getShowcaseSceneMeta(prevId).title}`);
           }
@@ -1198,7 +1205,7 @@ try {
       syncExperienceFrozenState();
       if (isLost) {
         stopAutoGrow(false);
-        experienceMachine.resetToTree();
+        resetStageShowcaseToTree();
         cameraController.stop("图形上下文已切换为静态海报，已停止摄像头");
         setStagePanelOpen(false);
         if (activeView.mode === "recipient" && activeView.card) {
@@ -1213,6 +1220,7 @@ try {
         posterEl.classList.remove("is-hidden");
         btnResetView.hidden = true;
       } else {
+        resetStageShowcaseToTree();
         posterEl.classList.add("is-hidden");
         btnOpenGesture.hidden = false;
         btnOpenGrowth.hidden = false;
@@ -1291,14 +1299,18 @@ function stepExperienceLoop(nowMs: number): void {
   lastExpTickMs = nowMs;
 
   const prevPhase = experienceMachine.getPhase();
+  const isPausedLoop = experienceMachine.isFrozen() || !sceneController.isPlaying();
   const snap = experienceMachine.tick(dtSec);
 
   if (
-    snap.phase !== "TREE" ||
-    prevPhase !== "TREE" ||
-    snap.reformRipple > 0 ||
-    lastSyncedRipple > 0
+    (!isPausedLoop &&
+      (snap.phase !== "TREE" ||
+        prevPhase !== "TREE" ||
+        snap.reformRipple > 0 ||
+        lastSyncedRipple > 0)) ||
+    showcaseDirty
   ) {
+    showcaseDirty = false;
     lastSyncedRipple = snap.reformRipple;
     const collectTargetNdc =
       snap.phase === "COLLECT"
@@ -1345,6 +1357,7 @@ btnOpenShowcase.addEventListener("click", enterFiveScenesManually);
 btnScenePrev.addEventListener("click", () => {
   const id = experienceMachine.stepSelection(-1);
   if (id) {
+    showcaseDirty = true;
     syncShowcaseHudUI(true);
     announcePolite(`已选中 ${getShowcaseSceneMeta(id).title}`);
   }
@@ -1353,6 +1366,7 @@ btnScenePrev.addEventListener("click", () => {
 btnSceneNext.addEventListener("click", () => {
   const id = experienceMachine.stepSelection(1);
   if (id) {
+    showcaseDirty = true;
     syncShowcaseHudUI(true);
     announcePolite(`已选中 ${getShowcaseSceneMeta(id).title}`);
   }
@@ -1425,6 +1439,7 @@ function onStageSwipeMove(e: PointerEvent): void {
     suppressClickUntilMs = performance.now() + 380;
     const nextId = experienceMachine.stepSelection(dx < 0 ? 1 : -1);
     if (nextId) {
+      showcaseDirty = true;
       syncShowcaseHudUI(true);
       announcePolite(`已选中 ${getShowcaseSceneMeta(nextId).title}`);
     }
@@ -1475,6 +1490,7 @@ window.addEventListener("keydown", (e) => {
     const delta = e.key === "ArrowLeft" ? -1 : 1;
     const id = experienceMachine.stepSelection(delta);
     if (id) {
+      showcaseDirty = true;
       syncShowcaseHudUI(true);
       if (target?.classList.contains("gallery-slot")) {
         gallerySlotButtons.get(id)?.focus();
@@ -1672,6 +1688,9 @@ function applyHashCardOrFallback(rawHash: string): boolean {
   const decoded = decodeShareCardHash(rawHash);
   if (decoded.kind === "none") return false;
 
+  // Invalidate any in-flight /c/:slug fetch so late responses cannot overwrite this hash card
+  routeNavSeq += 1;
+
   document.documentElement.classList.remove("is-card-route-booting");
   stageEl.classList.remove("is-awaiting-card");
   loadingPillEl.hidden = true;
@@ -1745,6 +1764,7 @@ function applyHashCardOrFallback(rawHash: string): boolean {
 const activeSlugRoute = parseSlugFromLocation();
 
 async function loadCardRoute(slug: string): Promise<void> {
+  const myNavSeq = ++routeNavSeq;
   if (!isValidSlug(slug)) {
     document.documentElement.classList.remove("is-card-route-booting");
     stageEl.classList.remove("is-awaiting-card");
@@ -1777,7 +1797,7 @@ async function loadCardRoute(slug: string): Promise<void> {
     stageEl.classList.add("is-awaiting-card");
   }
   const slowTimer = window.setTimeout(() => {
-    if (!dialogEl.open && !isCreatorPreviewMode) {
+    if (myNavSeq === routeNavSeq && !dialogEl.open && !isCreatorPreviewMode) {
       loadingPillEl.hidden = false;
     }
   }, 250);
@@ -1788,6 +1808,7 @@ async function loadCardRoute(slug: string): Promise<void> {
   try {
     const { card, viewerHasSparked } = await fetchWishCard(slug, clientToken);
     window.clearTimeout(slowTimer);
+    if (myNavSeq !== routeNavSeq) return;
     loadingPillEl.hidden = true;
 
     const effectiveRevealMode: CardRevealMode = isRevealMode(card.revealMode)
@@ -1829,6 +1850,7 @@ async function loadCardRoute(slug: string): Promise<void> {
     document.title = `${card.headline} · 给 ${card.recipient} 的圣诞树`;
   } catch (err) {
     window.clearTimeout(slowTimer);
+    if (myNavSeq !== routeNavSeq) return;
     loadingPillEl.hidden = true;
     document.documentElement.classList.remove("is-card-route-booting");
     stageEl.classList.remove("is-awaiting-card");
@@ -2514,8 +2536,10 @@ formEl.addEventListener("submit", async (e) => {
     let finalIsPublicHttps = localShare.isPublicHttps;
 
     // Best-effort sync with optional full-stack /api/cards when available
+    let persistedOnServer = false;
     try {
       const apiRes = await createWishCard(fullCheck.payload);
+      persistedOnServer = true;
       finalCard = {
         ...apiRes.card,
         revealMode: apiRes.card.revealMode ?? fullCheck.payload.revealMode,
@@ -2523,7 +2547,7 @@ formEl.addEventListener("submit", async (e) => {
       if (apiRes.publicShareUrl) {
         finalShareUrl = apiRes.publicShareUrl;
         finalIsPublicHttps = true;
-      } else {
+      } else if (configuredPublicOrigin) {
         const rebuilt = buildValidatedShareCardUrl(
           fullCheck.payload,
           finalCard.slug,
@@ -2533,6 +2557,15 @@ formEl.addEventListener("submit", async (e) => {
           finalShareUrl = rebuilt.shareUrl;
           finalIsPublicHttps = rebuilt.isPublicHttps;
         }
+      } else {
+        // Full-stack deployment without external static origin: preserve /c/:slug DB route & spark persistence
+        finalShareUrl = new URL(
+          apiRes.sharePath,
+          window.location.origin
+        ).toString();
+        finalIsPublicHttps =
+          window.location.protocol === "https:" &&
+          Boolean(normalizePublicShareOrigin(window.location.origin));
       }
     } catch (apiErr) {
       // On pure static hosting (GitHub Pages), /api/cards is absent -> use stateless #card=v1 link seamlessly!
@@ -2547,6 +2580,7 @@ formEl.addEventListener("submit", async (e) => {
         throw apiErr;
       }
     }
+    void persistedOnServer;
 
     const generated = {
       card: finalCard,
@@ -2805,6 +2839,7 @@ btnExitPreview.addEventListener("click", () => {
   enterShowcase: () => enterFiveScenesManually(),
   selectScene: (index: number) => {
     experienceMachine.selectByIndex(index);
+    showcaseDirty = true;
     syncShowcaseHudUI(true);
   },
   playSelected: () => {
