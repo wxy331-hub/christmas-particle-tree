@@ -5,6 +5,8 @@ const segmenter = new Intl.Segmenter("zh", { granularity: "grapheme" });
 const SLUG_REGEX = /^[A-Za-z0-9]{6,12}$/;
 const TOKEN_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
 const CONTROL_CHAR_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g;
+const LINE_BREAK_TEST = /[\r\n\u2028\u2029]/u;
+const LINE_BREAK_GLOBAL = /\r\n|[\r\n\u2028\u2029]/gu;
 
 export function countGraphemes(text: string): number {
   if (!text) return 0;
@@ -16,12 +18,15 @@ export function countGraphemes(text: string): number {
 }
 
 export function normalizeSingleLine(raw: string): string {
-  return raw.replace(CONTROL_CHAR_REGEX, "").replace(/[\r\n]+/g, " ").trim();
+  return raw
+    .replace(CONTROL_CHAR_REGEX, "")
+    .replace(LINE_BREAK_GLOBAL, " ")
+    .trim();
 }
 
 export function normalizeMultiline(raw: string): string {
   return raw
-    .replace(/\r\n?/g, "\n")
+    .replace(LINE_BREAK_GLOBAL, "\n")
     .replace(CONTROL_CHAR_REGEX, "")
     .trim();
 }
@@ -53,7 +58,16 @@ export interface FieldValidationResult {
 }
 
 export function validateHeadline(raw: string): FieldValidationResult {
-  if (/[\r\n]/.test(raw)) {
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    CONTROL_CHAR_REGEX.lastIndex = 0;
+    return {
+      valid: false,
+      normalized: normalizeSingleLine(raw),
+      count: countGraphemes(raw.trim()),
+      errorMessage: "画面主标题不能包含控制字符",
+    };
+  }
+  if (LINE_BREAK_TEST.test(raw)) {
     return {
       valid: false,
       normalized: normalizeSingleLine(raw),
@@ -80,7 +94,16 @@ export function validateHeadline(raw: string): FieldValidationResult {
 }
 
 export function validateRecipient(raw: string): FieldValidationResult {
-  if (/[\r\n]/.test(raw)) {
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    CONTROL_CHAR_REGEX.lastIndex = 0;
+    return {
+      valid: false,
+      normalized: normalizeSingleLine(raw),
+      count: countGraphemes(raw.trim()),
+      errorMessage: "收件人称呼不能包含控制字符",
+    };
+  }
+  if (LINE_BREAK_TEST.test(raw)) {
     return {
       valid: false,
       normalized: normalizeSingleLine(raw),
@@ -115,6 +138,15 @@ export function validateRecipient(raw: string): FieldValidationResult {
 }
 
 export function validateMessage(raw: string): FieldValidationResult {
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    CONTROL_CHAR_REGEX.lastIndex = 0;
+    return {
+      valid: false,
+      normalized: normalizeMultiline(raw),
+      count: countGraphemes(raw.trim()),
+      errorMessage: "祝福内容不能包含控制字符",
+    };
+  }
   const cleaned = normalizeMultiline(raw);
   const count = countGraphemes(cleaned);
   if (count === 0) {
@@ -151,7 +183,16 @@ export function validateMessage(raw: string): FieldValidationResult {
 }
 
 export function validateSender(raw: string): FieldValidationResult {
-  if (/[\r\n]/.test(raw)) {
+  if (CONTROL_CHAR_REGEX.test(raw)) {
+    CONTROL_CHAR_REGEX.lastIndex = 0;
+    return {
+      valid: false,
+      normalized: normalizeSingleLine(raw),
+      count: countGraphemes(raw.trim()),
+      errorMessage: "署名不能包含控制字符",
+    };
+  }
+  if (LINE_BREAK_TEST.test(raw)) {
     return {
       valid: false,
       normalized: normalizeSingleLine(raw),

@@ -238,6 +238,7 @@ export class HandCameraController {
     for (const track of acquiredStream.getVideoTracks()) {
       track.addEventListener("ended", () => {
         if (this.sessionId !== currentSession) return;
+        this.sessionId += 1;
         this.cleanupSessionResources();
         this.status = "error";
         this.callbacks.onStatusChange(
@@ -256,7 +257,7 @@ export class HandCameraController {
     }
 
     if (this.sessionId !== currentSession) {
-      this.cleanupSessionResources();
+      acquiredStream.getTracks().forEach((t) => t.stop());
       return;
     }
 
@@ -270,7 +271,10 @@ export class HandCameraController {
     try {
       landmarker = await loadLocalHandLandmarker();
     } catch {
-      if (this.sessionId !== currentSession) return;
+      if (this.sessionId !== currentSession) {
+        acquiredStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       this.cleanupSessionResources();
       this.status = "error";
       this.callbacks.onStatusChange(
@@ -282,7 +286,7 @@ export class HandCameraController {
     }
 
     if (this.sessionId !== currentSession) {
-      this.cleanupSessionResources();
+      acquiredStream.getTracks().forEach((t) => t.stop());
       return;
     }
 

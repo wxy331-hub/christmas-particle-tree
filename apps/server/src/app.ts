@@ -1,4 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
+import { resolve } from "node:path";
 import { openCardDatabase } from "./db.js";
 import { ApiError, cardNotFound } from "./errors.js";
 import { presets } from "./presets.js";
@@ -13,6 +15,7 @@ export interface AppServerOptions {
   now?: () => number;
   createRateLimit?: LimitOverrides;
   sparkRateLimit?: LimitOverrides;
+  trustProxy?: boolean | "loopback" | readonly string[];
   corsOrigin?: string | readonly string[];
   staticWebDir?: string;
 }
@@ -64,6 +67,44 @@ function headerToken(request: IncomingMessage) {
   return typeof token === "string" ? token : undefined;
 }
 
+export function parseTrustProxy(raw?: string): NonNullable<AppServerOptions["trustProxy"]> {
+  const value = raw?.trim();
+  if (!value || value === "false" || value === "0") return false;
+  if (value === "true" || value === "1") return true;
+  if (value === "loopback") return "loopback";
+  return value.split(",").map(ip => ip.trim()).filter(Boolean);
+}
+
+function normalizeIp(value: string): string | undefined {
+  const ip = value.trim();
+  const family = isIP(ip);
+  if (!family || ip.includes("%")) return undefined;
+  // 统一成 IPv6 的规范写法，让 IPv4 与其 IPv4-mapped 表示共用同一个键。
+  const ipv6 = family === 4 ? `::ffff:${ip}` : ip;
+  return new URL(`http://[${ipv6}]`).hostname.slice(1, -1);
+}
+
+function clientIp(request: IncomingMessage, trustProxy: boolean | ReadonlySet<string>) {
+  const remote = request.socket.remoteAddress ?? "";
+  if (!trustProxy) return remote;
+  const peer = normalizeIp(remote) ?? remote;
+  if (trustProxy !== true && !trustProxy.has(peer)) return peer;
+
+  const header = request.headers["x-forwarded-for"];
+  if (!header) return peer;
+  const hops = (Array.isArray(header) ? header.join(",") : header).split(",");
+  // 指定代理时，从最靠近服务的一端向外找，到第一个非受信地址为止。
+  if (trustProxy !== true) hops.reverse();
+  let client = peer;
+  for (const hop of hops) {
+    const ip = normalizeIp(hop);
+    if (!ip) continue;
+    client = ip;
+    if (trustProxy === true || !trustProxy.has(ip)) break;
+  }
+  return client;
+}
+
 function checkLimit(limiter: SlidingWindowRateLimiter, ip: string) {
   const seconds = limiter.take(ip);
   if (seconds !== undefined) {
@@ -76,12 +117,16 @@ export function createAppServer(options: AppServerOptions = {}) {
   const now = options.now ?? Date.now;
   const createLimit = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 12, ...options.createRateLimit, now });
   const sparkLimit = new SlidingWindowRateLimiter({ windowMs: 60_000, maxRequests: 30, ...options.sparkRateLimit, now });
+  const policy = options.trustProxy ?? false;
+  const trustProxy = typeof policy === "boolean" ? policy : new Set(
+    (policy === "loopback" ? ["127.0.0.1", "::1"] : policy).map(normalizeIp).filter((ip): ip is string => ip !== undefined),
+  );
   const configured = options.corsOrigin ?? process.env.CORS_ORIGIN;
   const origins = configured === undefined ? undefined : new Set(
     (typeof configured === "string" ? configured.split(",") : configured).map(origin => origin.trim()),
   );
   const staticRoot = findStaticRoot(options.staticWebDir);
-  const db = openCardDatabase(options.dbPath ?? "./data/christmas.sqlite");
+  const db = openCardDatabase(options.dbPath ?? resolve(import.meta.dirname, "../data/christmas.sqlite"));
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     const target = request.url ?? "/";
@@ -116,7 +161,6 @@ export function createAppServer(options: AppServerOptions = {}) {
       throw new ApiError(405, "METHOD_NOT_ALLOWED", "该接口不支持此请求方法");
     }
 
-    const ip = request.socket.remoteAddress ?? "";
     switch (route.name) {
       case "health":
         db.checkHealth();
@@ -126,7 +170,7 @@ export function createAppServer(options: AppServerOptions = {}) {
         json(response, 200, { presets });
         return;
       case "create": {
-        checkLimit(createLimit, ip);
+        checkLimit(createLimit, clientIp(request, trustProxy));
         const input = validateCard(await readJson(request));
         const card = db.createCard(input, new Date(now()).toISOString());
         json(response, 201, { card, sharePath: "/c/" + card.slug });
@@ -142,6 +186,7 @@ export function createAppServer(options: AppServerOptions = {}) {
         const slug = validateSlug(route.slug);
         if (!db.hasCard(slug)) throw cardNotFound();
         const token = requireSparkToken(await readJson(request, true), headerToken(request));
+        const ip = clientIp(request, trustProxy);
         const result = db.spark(slug, token, new Date(now()).toISOString(), () => checkLimit(sparkLimit, ip));
         json(response, 200, result);
       }

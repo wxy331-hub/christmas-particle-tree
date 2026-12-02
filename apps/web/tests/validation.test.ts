@@ -79,4 +79,16 @@ describe("web validation & grapheme counting", () => {
       sender: "小周",
     });
   });
+
+  it("rejects Unicode line separators U+2028/U+2029 in single-line fields and counts them as lines in message", () => {
+    expect(validateRecipient("阿\u2028宁").valid).toBe(false);
+    expect(validateHeadline("Merry\u2029Christmas").valid).toBe(false);
+    expect(validateSender("小\u2028周").valid).toBe(false);
+
+    const sevenUnicodeLines = ["1", "2", "3", "4", "5", "6", "7"].join("\u2028");
+    expect(validateMessage(sevenUnicodeLines)).toMatchObject({
+      valid: false,
+      errorMessage: "祝福内容最多支持 6 行",
+    });
+  });
 });

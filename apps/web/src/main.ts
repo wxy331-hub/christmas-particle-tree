@@ -19,7 +19,6 @@ import { HandCameraController } from "./handCamera";
 import {
   CardDraftInput,
   CardRevealMode,
-  countGraphemes,
   getOrCreateClientToken,
   isRevealMode,
   isValidSlug,
@@ -250,9 +249,11 @@ interface ViewState {
   wishCollapsed: boolean;
   cardUnsealed: boolean;
   revealProgress: number;
+  errorMessage: string;
+  errorCanRetry: boolean;
 }
 
-let activeView: ViewState = {
+let underlyingView: ViewState = {
   mode: "home",
   presetId: "douyin-rose-gold",
   headline: "Merry Christmas",
@@ -261,10 +262,11 @@ let activeView: ViewState = {
   wishCollapsed: false,
   cardUnsealed: true,
   revealProgress: 1,
+  errorMessage: "",
+  errorCanRetry: false,
 };
 
-let snapshotBeforeDialog: ViewState | null = null;
-let snapshotBeforePreview: ViewState | null = null;
+let activeView: ViewState = underlyingView;
 let isCreatorPreviewMode = false;
 let isReEditingAfterGenerate = false;
 let isUiHidden = false;
@@ -521,7 +523,7 @@ function renderWishCardUI(
   wishRecipientEl.textContent = `给 ${card.recipient}`;
   wishMessageEl.textContent = card.message;
 
-  if (countGraphemes(card.headline) > 20) {
+  if (card.headline !== "Merry Christmas") {
     wishFullHeadlineEl.textContent = card.headline;
     wishFullHeadlineEl.hidden = false;
   } else {
@@ -566,7 +568,18 @@ function applyViewStateToScreen(state: ViewState): void {
     } else {
       renderSealedCardUI(state.card);
     }
-  } else if (state.mode === "home") {
+  } else if (state.mode === "error") {
+    sealPanelEl.hidden = true;
+    wishPanelEl.hidden = true;
+    noticePanelEl.hidden = false;
+    noticeTextEl.textContent =
+      state.errorMessage || "贺卡内容加载未成功，请稍后重试。";
+    btnRetryLoad.hidden = !state.errorCanRetry;
+    if (state.errorCanRetry) {
+      btnRetryLoad.disabled = false;
+      btnRetryLoad.textContent = "重新加载";
+    }
+  } else {
     sealPanelEl.hidden = true;
     wishPanelEl.hidden = true;
     noticePanelEl.hidden = true;
@@ -614,7 +627,9 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
       btnPanelCamera.textContent = "关闭摄像头";
       btnSealCamera.textContent = "摄像头已开启";
       btnSealCamera.disabled = true;
-      progressOwner = "gesture";
+      if (!autoGrowActive && progressOwner !== "manual") {
+        progressOwner = "gesture";
+      }
     } else {
       btnPanelCamera.textContent =
         status === "error" ? "重试手势识别" : "开启摄像头";
@@ -947,8 +962,9 @@ window.addEventListener("keydown", (e) => {
 btnSealDirectOpen.addEventListener("click", () => {
   stopAutoGrow(false);
   cameraController.stop("已直接展开祝福，停止使用摄像头");
-  applyRevealProgress(1, { celebrateOnComplete: true });
   unsealActiveCard({ moveFocusToWish: true, collapseStageOnNarrow: true });
+  applyRevealProgress(1, { celebrateOnComplete: true });
+  wishRecipientEl.focus();
 });
 
 // --- Route Parsing & Initial Card Fetch (/c/:slug) ---
@@ -970,7 +986,7 @@ async function loadCardRoute(slug: string): Promise<void> {
   if (!isValidSlug(slug)) {
     stageEl.classList.remove("is-awaiting-card");
     loadingPillEl.hidden = true;
-    activeView = {
+    underlyingView = {
       mode: "error",
       presetId: "douyin-rose-gold",
       headline: "Merry Christmas",
@@ -979,19 +995,27 @@ async function loadCardRoute(slug: string): Promise<void> {
       wishCollapsed: false,
       cardUnsealed: true,
       revealProgress: 1,
+      errorMessage: "贺卡链接格式有误，请向发送者确认。",
+      errorCanRetry: false,
     };
-    applyViewStateToScreen(activeView);
+    if (!isCreatorPreviewMode) {
+      activeView = underlyingView;
+      if (!dialogEl.open) {
+        applyViewStateToScreen(activeView);
+      }
+    }
     if (webglReady) posterEl.classList.add("is-hidden");
-    noticePanelEl.hidden = false;
-    noticeTextEl.textContent = "贺卡链接格式有误，请向发送者确认。";
-    btnRetryLoad.hidden = true;
     announcePolite("贺卡链接格式有误，请向发送者确认。");
     return;
   }
 
-  stageEl.classList.add("is-awaiting-card");
+  if (!dialogEl.open && !isCreatorPreviewMode) {
+    stageEl.classList.add("is-awaiting-card");
+  }
   const slowTimer = window.setTimeout(() => {
-    loadingPillEl.hidden = false;
+    if (!dialogEl.open && !isCreatorPreviewMode) {
+      loadingPillEl.hidden = false;
+    }
   }, 250);
 
   btnRetryLoad.disabled = true;
@@ -1011,7 +1035,7 @@ async function loadCardRoute(slug: string): Promise<void> {
       reducedMotionQuery.matches ||
       webglDegraded;
 
-    activeView = {
+    underlyingView = {
       mode: "recipient",
       presetId: card.presetId,
       headline: card.headline,
@@ -1020,9 +1044,17 @@ async function loadCardRoute(slug: string): Promise<void> {
       wishCollapsed: false,
       cardUnsealed: alreadyUnsealed,
       revealProgress: alreadyUnsealed ? 1 : 0.06,
+      errorMessage: "",
+      errorCanRetry: false,
     };
-    completionCelebratedForRun = alreadyUnsealed;
-    applyViewStateToScreen(activeView);
+
+    if (!isCreatorPreviewMode) {
+      activeView = underlyingView;
+      completionCelebratedForRun = alreadyUnsealed;
+      if (!dialogEl.open) {
+        applyViewStateToScreen(activeView);
+      }
+    }
 
     stageEl.classList.remove("is-awaiting-card");
     if (webglReady && !webglDegraded) {
@@ -1034,7 +1066,14 @@ async function loadCardRoute(slug: string): Promise<void> {
     loadingPillEl.hidden = true;
     stageEl.classList.remove("is-awaiting-card");
 
-    activeView = {
+    const is404 = err instanceof ApiClientError && err.detail.status === 404;
+    const errMsg = is404
+      ? "未找到这张定制贺卡，当前展示默认圣诞树。"
+      : err instanceof ApiClientError
+        ? err.detail.message
+        : "贺卡内容加载未成功，请稍后重试。";
+
+    underlyingView = {
       mode: "error",
       presetId: "douyin-rose-gold",
       headline: "Merry Christmas",
@@ -1043,29 +1082,20 @@ async function loadCardRoute(slug: string): Promise<void> {
       wishCollapsed: false,
       cardUnsealed: true,
       revealProgress: 1,
+      errorMessage: errMsg,
+      errorCanRetry: !is404,
     };
-    applyViewStateToScreen(activeView);
+
+    if (!isCreatorPreviewMode) {
+      activeView = underlyingView;
+      if (!dialogEl.open) {
+        applyViewStateToScreen(activeView);
+      }
+    }
     if (webglReady && !webglDegraded) {
       posterEl.classList.add("is-hidden");
     }
-
-    wishPanelEl.hidden = true;
-    sealPanelEl.hidden = true;
-    noticePanelEl.hidden = false;
-
-    if (err instanceof ApiClientError && err.detail.status === 404) {
-      noticeTextEl.textContent = "未找到这张定制贺卡，当前展示默认圣诞树。";
-      btnRetryLoad.hidden = true;
-    } else {
-      noticeTextEl.textContent =
-        err instanceof ApiClientError
-          ? err.detail.message
-          : "贺卡内容加载未成功，请稍后重试。";
-      btnRetryLoad.hidden = false;
-      btnRetryLoad.disabled = false;
-      btnRetryLoad.textContent = "重新加载";
-    }
-    announcePolite(noticeTextEl.textContent);
+    announcePolite(errMsg);
   }
 }
 
@@ -1102,8 +1132,9 @@ btnSpark.addEventListener("click", async () => {
     return;
   }
 
-  const card = activeView.card;
-  if (!card || activeView.viewerHasSparked) return;
+  const targetView = underlyingView;
+  const card = targetView.card;
+  if (!card || targetView.viewerHasSparked) return;
 
   window.clearInterval(sparkRetryTimer);
   sparkFeedbackEl.hidden = true;
@@ -1112,13 +1143,17 @@ btnSpark.addEventListener("click", async () => {
   try {
     const result = await sparkWishCard(card.slug, clientToken);
     card.sparkCount = result.sparkCount;
-    activeView.viewerHasSparked = true;
-    sceneController?.triggerSparkBurst();
-    updateSparkButtonDisplay(card.sparkCount, true, false);
+    targetView.viewerHasSparked = true;
+    if (!dialogEl.open && !isCreatorPreviewMode) {
+      sceneController?.triggerSparkBurst();
+      updateSparkButtonDisplay(card.sparkCount, true, false);
+    }
     announcePolite(`星光已送达，当前已点亮 ${card.sparkCount} 次`);
   } catch (err) {
-    updateSparkButtonDisplay(card.sparkCount, false, false);
-    sparkFeedbackEl.hidden = false;
+    if (!dialogEl.open && !isCreatorPreviewMode) {
+      updateSparkButtonDisplay(card.sparkCount, false, false);
+      sparkFeedbackEl.hidden = false;
+    }
 
     if (err instanceof ApiClientError && err.detail.status === 429) {
       const waitSec = err.detail.retryAfterSeconds;
@@ -1479,16 +1514,10 @@ function openCustomizeDialog(mode: "draft" | "result" | "new-from-friend"): void
   stopAutoGrow(false);
   cameraController.stop("打开定制抽屉，本页已停止使用摄像头");
 
-  if (!isCreatorPreviewMode) {
-    snapshotBeforeDialog = {
-      ...activeView,
-      card: activeView.card ? { ...activeView.card } : null,
-    };
-  } else {
+  if (isCreatorPreviewMode) {
     isCreatorPreviewMode = false;
     previewBannerEl.hidden = true;
-    snapshotBeforeDialog = snapshotBeforePreview;
-    snapshotBeforePreview = null;
+    activeView = underlyingView;
   }
 
   sceneController?.setInteractionLocked(true);
@@ -1550,17 +1579,23 @@ dialogEl.addEventListener("close", () => {
   dialogEl.style.maxHeight = "";
   sceneController?.setInteractionLocked(false);
 
-  if (!isCreatorPreviewMode && snapshotBeforeDialog) {
-    activeView = snapshotBeforeDialog;
+  if (!isCreatorPreviewMode) {
+    activeView = underlyingView;
     applyViewStateToScreen(activeView);
   }
-  snapshotBeforeDialog = null;
   syncDockPrimaryLabel();
   wakeControlDock();
 });
 
 // --- Submit Form -> Mint Short Link ---
 let createCooldownTimer: number | undefined;
+
+function clearCreateCooldown(): void {
+  if (createCooldownTimer !== undefined) {
+    window.clearInterval(createCooldownTimer);
+    createCooldownTimer = undefined;
+  }
+}
 
 formEl.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1582,32 +1617,35 @@ formEl.addEventListener("submit", async (e) => {
     return;
   }
 
-  window.clearInterval(createCooldownTimer);
+  clearCreateCooldown();
   btnSubmitCard.disabled = true;
   const originalBtnLabel = btnSubmitCard.textContent;
   btnSubmitCard.textContent = "正在生成链接…";
 
   try {
     const { card, sharePath } = await createWishCard(fullCheck.payload);
-    // Ensure revealMode is retained on client object even if server omitted optional echo
     card.revealMode = card.revealMode ?? fullCheck.payload.revealMode;
     const shareUrl = new URL(sharePath, window.location.origin).toString();
     saveGeneratedState({ card, shareUrl });
     isReEditingAfterGenerate = false;
 
-    outputShareUrlEl.value = shareUrl;
-    copyFeedbackEl.hidden = true;
-    formViewEl.hidden = true;
-    resultViewEl.hidden = false;
+    if (dialogEl.open) {
+      outputShareUrlEl.value = shareUrl;
+      copyFeedbackEl.hidden = true;
+      formViewEl.hidden = true;
+      resultViewEl.hidden = false;
 
-    applyThemeVisuals(card.presetId, card.headline);
-    sceneController?.setRevealProgress(1);
-    renderWishCardUI(card, false, false);
+      applyThemeVisuals(card.presetId, card.headline);
+      sceneController?.setRevealProgress(1);
+      renderWishCardUI(card, false, false);
 
-    resultTitleEl.focus();
+      resultTitleEl.focus();
+    }
     announcePolite("专属圣诞树链接已生成");
   } catch (err) {
-    submitErrorBannerEl.hidden = false;
+    if (dialogEl.open) {
+      submitErrorBannerEl.hidden = false;
+    }
     if (err instanceof ApiClientError && err.detail.status === 429) {
       const waitSec = err.detail.retryAfterSeconds;
       if (waitSec && waitSec > 0) {
@@ -1617,7 +1655,7 @@ formEl.addEventListener("submit", async (e) => {
         createCooldownTimer = window.setInterval(() => {
           rem -= 1;
           if (rem <= 0) {
-            window.clearInterval(createCooldownTimer);
+            clearCreateCooldown();
             btnSubmitCard.disabled = false;
             btnSubmitCard.textContent = originalBtnLabel;
             submitErrorBannerEl.hidden = true;
@@ -1635,7 +1673,7 @@ formEl.addEventListener("submit", async (e) => {
     }
     announcePolite(submitErrorTextEl.textContent);
   } finally {
-    if (!createCooldownTimer) {
+    if (createCooldownTimer === undefined) {
       btnSubmitCard.disabled = false;
       btnSubmitCard.textContent = originalBtnLabel;
     }
@@ -1712,8 +1750,6 @@ btnCreateAnother.addEventListener("click", () => {
 btnPreviewRecipient.addEventListener("click", () => {
   if (!lastGeneratedResult) return;
   isCreatorPreviewMode = true;
-  snapshotBeforePreview = snapshotBeforeDialog;
-  snapshotBeforeDialog = null;
   dialogEl.close();
 
   const previewCard = { ...lastGeneratedResult.card };
@@ -1732,6 +1768,8 @@ btnPreviewRecipient.addEventListener("click", () => {
     wishCollapsed: false,
     cardUnsealed: startUnsealed,
     revealProgress: startUnsealed ? 1 : 0.06,
+    errorMessage: "",
+    errorCanRetry: false,
   };
   completionCelebratedForRun = startUnsealed;
   applyViewStateToScreen(activeView);

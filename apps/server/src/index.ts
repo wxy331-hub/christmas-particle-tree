@@ -1,4 +1,4 @@
-import { createAppServer } from "./app.js";
+import { createAppServer, parseTrustProxy } from "./app.js";
 
 const portText = process.env.PORT ?? "3001";
 const port = Number(portText);
@@ -8,6 +8,7 @@ if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port > 65535) {
 
 const app = createAppServer({
   dbPath: process.env.DB_PATH,
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   staticWebDir: process.env.STATIC_WEB_DIR,
   corsOrigin: process.env.CORS_ORIGIN,
 });

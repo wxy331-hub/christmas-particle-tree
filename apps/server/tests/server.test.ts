@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAppServer, type AppServerOptions } from "../src/app.js";
+import { createAppServer, parseTrustProxy, type AppServerOptions } from "../src/app.js";
 import type { CardInput } from "../src/validation.js";
 
 const testDir = fileURLToPath(new URL(".", import.meta.url));
@@ -52,8 +52,8 @@ function send(method: string, path: string, body?: string, headers: OutgoingHttp
   });
 }
 
-function post(path: string, value: unknown) {
-  return send("POST", path, JSON.stringify(value), { "Content-Type": "application/json" });
+function post(path: string, value: unknown, headers: OutgoingHttpHeaders = {}) {
+  return send("POST", path, JSON.stringify(value), { "Content-Type": "application/json", ...headers });
 }
 
 function json<T = unknown>(reply: Reply, status: number): T {
@@ -83,8 +83,8 @@ async function createCard(overrides: Record<string, string> = {}) {
   return card;
 }
 
-function spark(slug: string, clientToken: string) {
-  return post("/api/cards/" + slug + "/spark", { clientToken });
+function spark(slug: string, clientToken: string, headers: OutgoingHttpHeaders = {}) {
+  return post("/api/cards/" + slug + "/spark", { clientToken }, headers);
 }
 
 describe("贺卡 HTTP API", () => {
@@ -323,6 +323,57 @@ describe("贺卡 HTTP API", () => {
     clockMs += 58_500;
     expect(json(await spark(second.slug, token), 200)).toEqual({ ...lit, slug: second.slug });
     expectRateLimited(await spark(second.slug, "another-visitor"), 2);
+  });
+});
+
+describe("反向代理客户端 IP 限流", () => {
+  const left = "198.51.100.1";
+  const right = "203.0.113.9";
+  const limits = { createRateLimit: { maxRequests: 1 }, sparkRateLimit: { maxRequests: 1 } };
+  const from = (addresses: string | string[]) => ({ "X-Forwarded-For": addresses });
+
+  it.each([
+    [undefined, false], ["", false], ["   ", false], ["false", false], ["0", false],
+    ["true", true], ["1", true], ["loopback", "loopback"],
+    [" , 10.0.0.1, , ::1 , ", ["10.0.0.1", "::1"]],
+  ] as const)("解析 TRUST_PROXY=%j", (raw, expected) => {
+    expect(parseTrustProxy(raw)).toEqual(expected);
+  });
+
+  it.each([
+    ["默认配置", {}], ["直连地址与名单不匹配", { trustProxy: ["10.0.0.1"] }],
+  ] as const)("%s 时更换转发头仍共用直连 IP 的配额", async (_label, options) => {
+    await listen({ ...limits, ...options });
+    const { card } = json<{ card: Card }>(await post("/api/cards", greeting, from(left)), 201);
+    expectRateLimited(await post("/api/cards", greeting, from(right)), 60);
+    json(await spark(card.slug, token, from(left)), 200);
+    expectRateLimited(await spark(card.slug, "visitor-2", from(right)), 60);
+  });
+
+  it.each([
+    ["loopback", right, left, "::1"],
+    [["::ffff:127.0.0.1", "10.0.0.1"], right, left, "::ffff:10.0.0.1"],
+    [true, left, right, "127.0.0.1"],
+  ] as const)("trustProxy=%j 时按选定客户端分别计算创建与点亮配额", async (trustProxy, client, other, lastProxy) => {
+    await listen({ ...limits, trustProxy });
+    const chain = `${left}, ${right}`;
+    const { card } = json<{ card: Card }>(await post("/api/cards", greeting, from(chain)), 201);
+    expectRateLimited(await post("/api/cards", greeting, from(client)), 60);
+    json(await post("/api/cards", greeting, from(other)), 201);
+
+    json(await spark(card.slug, token, from([`, ${chain}`, lastProxy])), 200);
+    expectRateLimited(await spark(card.slug, "visitor-2", from(`::ffff:${client}`)), 60);
+    expect(json(await spark(card.slug, "visitor-2", from(other)), 200)).toMatchObject({ sparkCount: 2 });
+  });
+
+  it("全为受信代理时取最左侧地址，缺少有效转发地址时回落到直连地址", async () => {
+    await listen({ ...limits, trustProxy: "loopback" });
+    json(await post("/api/cards", greeting, from("::1, ::ffff:127.0.0.1")), 201);
+    expectRateLimited(await post("/api/cards", greeting, from("::1")), 60);
+    json(await post("/api/cards", greeting), 201);
+    for (const header of ["", " , , ", "unknown, invalid", "::ffff:7f00:1"]) {
+      expectRateLimited(await post("/api/cards", greeting, from(header)), 60);
+    }
   });
 });
 

@@ -417,6 +417,9 @@ export function createScene(
     snowMat.uniforms["uScaleFactor"]!.value = scaleFactor;
 
     updateCameraTransform();
+    if (firstFrameFired && !timeline.isPlaying()) {
+      renderAt(timeline.getSeconds());
+    }
   }
 
   resize(viewportWidth, viewportHeight);
@@ -617,6 +620,13 @@ export function createScene(
           MIN_POLAR_RAD,
           MAX_POLAR_RAD
         );
+        if (!timeline.isPlaying()) {
+          currentAzimuth = targetAzimuth;
+          currentPolar = targetPolar;
+          wasOffsetReported = isCameraOffset();
+          options.onCameraOffsetChange?.(wasOffsetReported);
+          renderAt(timeline.getSeconds());
+        }
       }
     } else if (
       activePointers.size === 2 &&
@@ -631,6 +641,12 @@ export function createScene(
         MIN_ZOOM_FACTOR,
         MAX_ZOOM_FACTOR
       );
+      if (!timeline.isPlaying()) {
+        currentZoomFactor = targetZoomFactor;
+        wasOffsetReported = isCameraOffset();
+        options.onCameraOffsetChange?.(wasOffsetReported);
+        renderAt(timeline.getSeconds());
+      }
     }
   };
 
@@ -667,6 +683,12 @@ export function createScene(
       MAX_ZOOM_FACTOR
     );
     lastManualEndMs = performance.now();
+    if (!timeline.isPlaying()) {
+      currentZoomFactor = targetZoomFactor;
+      wasOffsetReported = isCameraOffset();
+      options.onCameraOffsetChange?.(wasOffsetReported);
+      renderAt(timeline.getSeconds());
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
