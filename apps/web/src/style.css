@@ -1048,6 +1048,10 @@ dialog::backdrop {
   opacity: 0.42;
 }
 
+.stage.has-night-backdrop.is-showcase-playing .greeting-title {
+  opacity: 0;
+}
+
 .showcase-hud {
   position: absolute;
   z-index: 6;

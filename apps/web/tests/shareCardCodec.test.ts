@@ -99,7 +99,7 @@ describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machin
     );
   });
 
-  it("runs full 7-state cycle, awards badge only at natural end, and handles early exit", () => {
+  it("reforms the tree without awarding a badge when playback ends early", () => {
     const completed: string[] = [];
     const machine = new FiveSceneExperienceMachine({
       onSceneComplete: (id) => completed.push(id),
@@ -114,7 +114,6 @@ describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machin
     expect(machine.getPhase()).toBe("SELECT");
     expect(machine.getSelectedSceneId()).toBe("orbit");
 
-    // Select Rose (9s) -> Play -> exit midway -> 0 completions
     machine.selectByIndex(1);
     expect(machine.getSelectedSceneId()).toBe("rose");
     machine.triggerPlaySelected();
@@ -127,31 +126,65 @@ describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machin
     // Finish reforming to TREE
     for (let i = 0; i < 12; i++) machine.tick(0.1);
     expect(machine.getPhase()).toBe("TREE");
+    expect(completed).toEqual([]);
+  });
 
-    // Scatter again -> Play Rose to natural 9s end -> awards rose ONCE and enters COLLECT -> SELECT
+  it.each([
+    [0, "orbit"],
+    [1, "rose"],
+    [2, "castle"],
+    [3, "umbrella"],
+    [4, "heart"],
+  ] as const)("collects slot %i (%s) at five active seconds and awards it once", (index, sceneId) => {
+    const cardKey = `timing-${sceneId}`;
+    const completions: boolean[] = [];
+    const machine = new FiveSceneExperienceMachine({
+      onSceneComplete: (id, _sequence, key) => {
+        expect([id, key]).toEqual([sceneId, cardKey]);
+        const { newlyLit, collected } = markSceneCollected(key, id);
+        expect([...collected]).toEqual([sceneId]);
+        completions.push(newlyLit);
+      },
+    });
     machine.triggerScatter();
-    for (let i = 0; i < 12; i++) machine.tick(0.1);
-    machine.triggerPlaySelected();
-    for (let i = 0; i < 6; i++) machine.tick(0.1);
-    for (let i = 0; i < 95; i++) machine.tick(0.1);
-    expect(completed).toEqual(["rose"]);
-    expect(machine.getPhase()).toBe("COLLECT");
+    for (let frame = 0; frame < 8; frame++) machine.tick(0.125);
+    expect(machine.selectByIndex(index)).toBe(true);
 
-    for (let i = 0; i < 10; i++) machine.tick(0.1);
+    function startPlayback() {
+      expect(machine.triggerPlaySelected(cardKey)).toBe(true);
+      for (let frame = 0; frame < 4; frame++) machine.tick(0.125);
+      expect(machine.getSnapshot()).toMatchObject({
+        phase: "PLAY", selectedSceneId: sceneId, playLocalSeconds: 0, playDurationSeconds: 5,
+      });
+    }
+
+    startPlayback();
+    expect(machine.tick(4.99)).toMatchObject({ phase: "PLAY", playLocalSeconds: 4.99 });
+    machine.setFrozen(true);
+    expect(machine.tick(10)).toMatchObject({ phase: "PLAY", playLocalSeconds: 4.99 });
+    expect(completions).toEqual([]);
+    machine.setFrozen(false);
+    expect(machine.tick(0.01)).toMatchObject({ phase: "COLLECT", playLocalSeconds: 5 });
+    expect(completions).toEqual([true]);
+    for (let frame = 0; frame < 8; frame++) machine.tick(0.125);
     expect(machine.getPhase()).toBe("SELECT");
+    expect(completions).toEqual([true]);
 
-    const rec1 = markSceneCollected("cardTest01", "rose");
-    expect(rec1.newlyLit).toBe(true);
-    const rec2 = markSceneCollected("cardTest01", "rose");
-    expect(rec2.newlyLit).toBe(false);
-    expect(rec2.collected.size).toBe(1);
+    startPlayback();
+    expect(machine.tick(5.25)).toMatchObject({ phase: "COLLECT", playLocalSeconds: 5 });
+    machine.triggerReformToTree();
+    for (let frame = 0; frame < 8; frame++) machine.tick(0.125);
+    expect(machine.getPhase()).toBe("TREE");
+    expect(completions).toEqual([true, false]);
+  });
 
-    // Object.prototype property names as card IDs must never throw or leak inherited values
+  it("supports card IDs matching Object.prototype properties", () => {
     const protoRes = markSceneCollected("toString", "orbit");
     expect(protoRes.newlyLit).toBe(true);
     expect([...protoRes.collected]).toEqual(["orbit"]);
+  });
 
-    // Stripping /c/:slug when creating a new card from an HTTPS legacy card page
+  it("strips the legacy card slug when sharing from a legacy card page", () => {
     const fromLegacyRoute = buildValidatedShareCardUrl(
       {
         presetId: "douyin-rose-gold",

@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { createRoseGeometry, sampleRoseParticle } from "./rose";
-import { fillCastleGeometry } from "./castleGeometry";
+import { castleBuildingPointCount, createCastleMaterial, fillCastleGeometry } from "./castleGeometry";
 import { createSeededRng } from "./geometry";
 import { PARTICLE_FRAGMENT_GLSL } from "./materials";
 import {
@@ -10,7 +10,7 @@ import {
   TreeThemePreset,
 } from "./presets";
 import { TWO_PI } from "./timeline";
-import { createOrbitDial, createStationEdges, createStationSkin, STATION_DEPLOY_GLSL, STATION_PITCH, STATION_RADII } from "./orbit";
+import { createOrbitSymbols, createStationEdges, fillOrbitParticles, ORBIT_SYMBOL_FRAGMENT, STATION_DEPLOY_GLSL, STATION_RADII } from "./orbit";
 
 export type ShowcaseVisualMode =
   | "hidden"
@@ -61,11 +61,16 @@ export interface ShowcaseController {
 
 const STAGE_CENTER_Y = 2.62;
 
+// Each scene's authored cue sheet is sampled in full during the five-second playback.
+const CUE_SHEET_SECONDS: Record<ShowcaseSceneId, number> = {
+  orbit: 12, rose: 9, castle: 13, umbrella: 15, heart: 15,
+};
+
 // Width and front depth cover each rotating subject, in local scene units.
 // The broad sea under the heart has its own scale so its shoreline stays in frame.
 const STAGE_FRAMING: Record<ShowcaseSceneId, { scale: number; halfWidth: number; frontDepth: number }> = {
-  orbit:    { scale: 1.58, halfWidth: 2.66, frontDepth: 1.55 },
-  rose:     { scale: 1.85, halfWidth: 1.70, frontDepth: 2.15 },
+  orbit:    { scale: 2.18, halfWidth: 2.66, frontDepth: 1.55 },
+  rose:     { scale: 2.02, halfWidth: 1.99, frontDepth: 2.08 },
   castle:   { scale: 1.82, halfWidth: 1.86, frontDepth: 1.65 },
   umbrella: { scale: 1.55, halfWidth: 2.90, frontDepth: 2.60 },
   heart:    { scale: 1.85, halfWidth: 2.10, frontDepth: 1.65 },
@@ -82,6 +87,7 @@ function createShowcasePointMaterial(pixelRatio: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uCueTime: { value: 0 },
       uStationBuild: { value: 7 },
       uOrbitBeam: { value: 0 },
       uSceneIndex: { value: 0 },
@@ -98,6 +104,7 @@ function createShowcasePointMaterial(pixelRatio: number): THREE.ShaderMaterial {
     },
     vertexShader: /* glsl */ `
       uniform float uTime;
+      uniform float uCueTime;
       uniform float uOrbitBeam;
       ${STATION_DEPLOY_GLSL}
       uniform float uSceneIndex;
@@ -143,13 +150,15 @@ function createShowcasePointMaterial(pixelRatio: number): THREE.ShaderMaterial {
         if (uSceneIndex < 0.5) {
           if (aRole > 1.5) {
             float streamT = fract(aPhase + uTime * (0.30 + aAux.x * 0.20));
-            p.x = -2.18 + streamT * 4.72;
-            float coneR = (0.035 + streamT * 0.44) * aAux.y;
+            p.x = -2.41 - streamT * 1.58;
+            float coneR = (0.014 + streamT * 0.16) * aAux.y;
             float angle = aAux.z + uTime * 1.8;
             p.yz = vec2(sin(angle), cos(angle)) * coneR;
-            alpha = uOrbitBeam * sin(streamT * 3.14159265) * 0.65;
+            alpha = uOrbitBeam * (1.0 - smoothstep(0.22, 1.0, streamT));
+            extraSize = 1.65;
           } else {
             float assembled;
+            if (aRole > 0.5) p = spinHalo(p, aAux.x, uTime);
             p = deployStation(p, aAux.x, assembled);
             alpha = assembled * (0.86 + 0.14 * sin(uTime * 1.6 + aPhase * 6.28318));
           }
@@ -163,13 +172,18 @@ function createShowcasePointMaterial(pixelRatio: number): THREE.ShaderMaterial {
         }
         // Scene 2: Stardust Digital Castle — rack-focus bokeh blur at opening
         else if (uSceneIndex < 2.5) {
-          if (uBokehBlur > 0.001) {
-            p += aAux * uBokehBlur * 0.68;
-            bokeh = mix(0.14, 0.95, uBokehBlur);
-            extraSize = mix(1.0, 2.95, uBokehBlur);
-            alpha = mix(0.95, 0.58, uBokehBlur);
-          } else {
-            alpha = 0.86 + 0.14 * sin(uTime * 2.4 + aPhase * 6.28318);
+          float flash = pow(.5+.5*sin(uTime*2.4+aPhase*43.), 7.0);
+          alpha = .46 + .54*flash;
+          if (aRole > 0.5) {
+            alpha = (1.0-smoothstep(3.5,7.5,uCueTime)*.87)*(.67+.47*flash);
+            p.y += .025*sin(uTime*.55+aPhase*16.);
+          }
+          if (uBokehBlur > .001) {
+            p += aAux*uBokehBlur*.52;
+            float glint = step(.994,aPhase);
+            bokeh = mix(.14,.99,uBokehBlur);
+            extraSize = mix(1., 1.+glint*52.,uBokehBlur);
+            alpha = mix(alpha, glint*.83, uBokehBlur);
           }
         }
         // Scene 3: Floating Dream Umbrella — diagonal wipe, swaying pearl chains, falling petals & rising S-cloud
@@ -232,6 +246,9 @@ function createShowcasePointMaterial(pixelRatio: number): THREE.ShaderMaterial {
 
         vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
         vColor = aColor;
+        if (uSceneIndex > 1.5 && uSceneIndex < 2.5 && uBokehBlur > .001 && aPhase > .994) {
+          vColor = mix(vColor, mix(vec3(.57,.43,.92),vec3(.91,.93,1.),aAux.y+.5),uBokehBlur);
+        }
         vAlpha = alpha * uOpacity;
         vBokeh = bokeh;
 
@@ -307,40 +324,23 @@ export function createShowcaseController(
   group.add(orbitRig);
   const disposableAuxGeos: THREE.BufferGeometry[] = [];
 
-  const orbitLineMat = new THREE.LineBasicMaterial({
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.84,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-  });
-  const orbitRingGroups = [
-    { radius: 1.46, ticks: 32, tilt: 0.87, roll: -0.26, color: "#6da2be" },
-    { radius: 1.95, ticks: 48, tilt: -0.67, roll: 0.42, color: "#ad947b" },
-    { radius: 2.45, ticks: 64, tilt: 0.18, roll: 0.31, color: "#65bfd1" },
-  ].map(({ radius, ticks, tilt, roll, color }) => {
-    const ringGeo = createOrbitDial(radius, ticks, new THREE.Color(color));
-    disposableAuxGeos.push(ringGeo);
-    const ring = new THREE.LineSegments(ringGeo, orbitLineMat);
-    ring.rotation.set(tilt, 0, roll);
-    orbitRig.add(ring);
-    return ring;
-  });
-
   const stationEdges = createStationEdges();
   disposableAuxGeos.push(stationEdges);
   const stationLineMat = new THREE.ShaderMaterial({
     vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uStationBuild: stageMat.uniforms["uStationBuild"]!, uCollect: stageMat.uniforms["uCollect"]! },
+    uniforms: { uStationBuild: stageMat.uniforms["uStationBuild"]!, uCollect: stageMat.uniforms["uCollect"]!, uTime: stageMat.uniforms["uTime"]! },
     vertexShader: /* glsl */ `
       ${STATION_DEPLOY_GLSL}
       uniform float uCollect;
       attribute float aSection;
+      attribute float aHalo;
+      uniform float uTime;
       varying vec3 vTint;
       varying float vAlpha;
       void main() {
         float assembled;
-        vec3 p = deployStation(position, aSection, assembled);
+        vec3 p = aHalo > 0.5 ? spinHalo(position, aSection, uTime) : position;
+        p = deployStation(p, aSection, assembled);
         vTint = color;
         vAlpha = assembled * (1.0 - smoothstep(0.0, 0.55, uCollect)) * 0.87;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
@@ -353,54 +353,34 @@ export function createShowcaseController(
     `,
   });
   orbitRig.add(new THREE.LineSegments(stationEdges, stationLineMat));
-  const stationSkin = createStationSkin();
-  disposableAuxGeos.push(stationSkin);
-  const skinMat = new THREE.ShaderMaterial({
-    vertexColors: true,
-    transparent: true,
-    depthWrite: false,
-    uniforms: stationLineMat.uniforms,
-    vertexShader: /* glsl */ `
+  const symbolGeo = createOrbitSymbols();
+  disposableAuxGeos.push(symbolGeo);
+  const symbolMat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { ...stationLineMat.uniforms, uPixelRatio: stageMat.uniforms["uPixelRatio"]! },
+    vertexShader: `
       ${STATION_DEPLOY_GLSL}
-      uniform float uCollect;
-      attribute float aSection;
-      varying vec3 vTint;
-      varying vec3 vNormal;
-      varying vec3 vEye;
-      varying float vAlpha;
+      uniform float uTime, uPixelRatio, uCollect;
+      attribute float aSection, aKind, aSize;
+      varying float vKind, vAlpha;
       void main() {
         float assembled;
-        vec3 p = deployStation(position, aSection, assembled);
+        vec3 p = deployStation(spinHalo(position, aSection, uTime), aSection, assembled);
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        vTint = color;
-        vNormal = normalize(normalMatrix * normal);
-        vEye = -mv.xyz;
-        vAlpha = assembled * (1.0 - smoothstep(0.0, 0.50, uCollect)) * 0.96;
+        vAlpha = assembled * (1.0 - smoothstep(0.0, 0.55, uCollect));
+        vKind = aKind;
+        gl_PointSize = clamp(aSize * uPixelRatio * 15.0 / max(2.0, -mv.z), 2.0, 62.0 * uPixelRatio);
         gl_Position = projectionMatrix * mv;
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      varying vec3 vTint;
-      varying vec3 vNormal;
-      varying vec3 vEye;
-      varying float vAlpha;
-      void main() {
-        vec3 n = normalize(vNormal);
-        vec3 light = normalize(vec3(-0.48, 0.76, 0.68));
-        float diffuse = 0.22 + 0.78 * max(0.0, dot(n, light));
-        float highlight = pow(max(0.0, dot(n, normalize(light + normalize(vEye)))), 28.0);
-        gl_FragColor = vec4(vTint * diffuse + vec3(0.23,0.28,0.30) * highlight, vAlpha);
-        #include <colorspace_fragment>
-      }
-    `,
+      }`,
+    fragmentShader: ORBIT_SYMBOL_FRAGMENT,
   });
-  const stationHull = new THREE.Mesh(stationSkin, skinMat);
-  stationHull.renderOrder = -1;
-  orbitRig.add(stationHull);
+  const symbols = new THREE.Points(symbolGeo, symbolMat);
+  symbols.frustumCulled = false;
+  orbitRig.add(symbols);
 
-  const beamConeGeo = new THREE.ConeGeometry(0.92, 4.8, 32, 1, true);
-  beamConeGeo.rotateZ(Math.PI * 0.5);
-  beamConeGeo.translate(0.15, 0, 0);
+  const beamConeGeo = new THREE.ConeGeometry(0.16, 1.58, 40, 1, true);
+  beamConeGeo.rotateZ(-Math.PI * 0.5);
+  beamConeGeo.translate(-3.20, 0, 0);
   disposableAuxGeos.push(beamConeGeo);
   const beamConeMat = new THREE.ShaderMaterial({
     uniforms: {
@@ -419,10 +399,9 @@ export function createShowcaseController(
       varying vec2 vUv;
       void main() {
         if (uBeamIntensity <= 0.002) discard;
-        float axial = smoothstep(0.0, 0.22, vUv.y) * (1.0 - smoothstep(0.35, 1.0, vUv.y));
-        vec3 col = mix(vec3(0.42, 0.92, 1.0), vec3(0.95, 0.99, 1.0), 1.0 - vUv.y);
-        float a = axial * 0.42 * uBeamIntensity;
-        gl_FragColor = vec4(col * a, a);
+        float axial = smoothstep(0.0, 0.76, vUv.y);
+        vec3 col = mix(vec3(0.62, 0.66, 1.0), vec3(0.98, 0.97, 1.0), vUv.y);
+        gl_FragColor = vec4(col, axial * 0.55 * uBeamIntensity);
       }
     `,
     transparent: true,
@@ -434,7 +413,7 @@ export function createShowcaseController(
   orbitRig.add(orbitBeamMesh);
 
   // --- Scene 1 auxiliary: pure-white luminous wireframe bounding box for Eternal Rose ---
-  const boxGeo = new THREE.BoxGeometry(2.38, 3.55, 2.38);
+  const boxGeo = new THREE.BoxGeometry(3.00, 3.50, 2.65);
   const edgesGeo = new THREE.EdgesGeometry(boxGeo);
   boxGeo.dispose();
   disposableAuxGeos.push(edgesGeo);
@@ -479,40 +458,106 @@ export function createShowcaseController(
         #include <colorspace_fragment>
       }`,
   });
-  let rosePetals: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial> | undefined;
-  let castleShell: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial> | undefined;
-
-  // --- Scene 2 auxiliary: spiraling shooting-star comet & stardust ribbon around Castle spire ---
-  const COMET_TRAIL_COUNT = 160;
-  const cometPositions = new Float32Array(COMET_TRAIL_COUNT * 3);
-  const cometGeo = new THREE.BufferGeometry();
-  cometGeo.setAttribute("position", new THREE.BufferAttribute(cometPositions, 3));
-  disposableAuxGeos.push(cometGeo);
-  cometGeo.setAttribute("aTail", new THREE.Float32BufferAttribute(
-    Array.from({ length: COMET_TRAIL_COUNT }, (_, i) => i / (COMET_TRAIL_COUNT - 1)), 1));
-  const cometMat = new THREE.ShaderMaterial({
-    uniforms: { uOpacity: { value: 0 }, uDpr: stageMat.uniforms["uPixelRatio"]! },
+  const roseDustMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uMist: { value: 0 },
+      uPixelRatio: stageMat.uniforms["uPixelRatio"]!,
+      uScaleFactor: stageMat.uniforms["uScaleFactor"]!,
+      uCollect: stageMat.uniforms["uCollect"]!,
+      uCollectTargetLocal: stageMat.uniforms["uCollectTargetLocal"]!,
+    },
+    vertexColors: true, transparent: true, depthWrite: true,
     vertexShader: `
-      attribute float aTail;
-      uniform float uDpr;
-      varying float vTail;
+      attribute float aSize;
+      uniform float uPixelRatio, uScaleFactor, uCollect, uMist;
+      uniform vec3 uCollectTargetLocal;
+      varying vec3 vColor;
+      ${COLLECT_GLSL}
       void main() {
-        vTail = aTail;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        gl_PointSize = uDpr * (2.0 + 3.0 * (1.0 - aTail) + 7.0 * exp(-aTail * 70.0));
+        vColor = color;
+        vec3 p = collectPosition(position, uCollect, uCollectTargetLocal);
+        vec4 eye = modelViewMatrix * vec4(p, 1.);
+        gl_Position = projectionMatrix * eye;
+        float size = aSize * uPixelRatio * uScaleFactor * mix(19.0, 52.0, uMist) / max(1.0, -eye.z);
+        gl_PointSize = clamp(size * mix(1.0, 0.32, uCollect), 1.0, 22.0);
       }`,
     fragmentShader: `
-      varying float vTail;
-      uniform float uOpacity;
+      uniform float uMist;
+      varying vec3 vColor;
       void main() {
-        float r = length(gl_PointCoord - 0.5) * 2.0;
-        float glow = 1.0 - smoothstep(0.0, 1.0, r);
-        gl_FragColor = vec4(mix(vec3(0.94, 0.99, 1.0), vec3(0.24, 0.62, 1.0), vTail),
-          glow * glow * (1.0 - vTail) * uOpacity);
+        float r = length(gl_PointCoord - 0.5) * 2.;
+        if (r > .95) discard;
+        float grain = (1.0 - smoothstep(.44, 1., r)) * .90;
+        float haze = exp(-3.8 * r * r) * .24;
+        gl_FragColor = vec4(vColor, mix(grain, haze, uMist));
+        #include <colorspace_fragment>
       }`,
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
+  });
+  // Lay down the soft cloud underneath the depth-tested fibres. Both draws
+  // reference the same static buffer and collect into the same badge target.
+  const roseMistMat = roseDustMat.clone();
+  roseMistMat.uniforms = { ...roseDustMat.uniforms, uMist: { value: 1 } };
+  roseMistMat.depthWrite = false;
+  let roseDust: THREE.Points<THREE.BufferGeometry, THREE.ShaderMaterial> | undefined;
+  const castleMat = createCastleMaterial({
+    uCollect: stageMat.uniforms["uCollect"]!,
+    uCollectTargetLocal: stageMat.uniforms["uCollectTargetLocal"]!,
+    uBokehBlur: stageMat.uniforms["uBokehBlur"]!,
+  }, COLLECT_GLSL);
+  let castleShell: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial> | undefined;
+
+  // Diffraction star, broad mist and drifting fine sparks share a helical orbit.
+  const cometCount = 2700;
+  const seeds = new Float32Array(cometCount * 3);
+  const cometRng = createSeededRng(seed ^ 0xcc014);
+  for (let i = 0; i < seeds.length; i++) seeds[i] = cometRng();
+  const cometGeo = new THREE.BufferGeometry();
+  cometGeo.setAttribute("position", new THREE.BufferAttribute(seeds, 3));
+  cometGeo.setAttribute("aTail", new THREE.Float32BufferAttribute(
+    Array.from({ length: cometCount }, (_, i) => i / (cometCount - 1)), 1));
+  disposableAuxGeos.push(cometGeo);
+  const cometMat = new THREE.ShaderMaterial({
+    uniforms: { uHead: { value: 0 }, uOpacity: { value: 0 }, uDpr: stageMat.uniforms["uPixelRatio"]! },
+    vertexShader: `
+      uniform float uHead, uDpr;
+      attribute float aTail;
+      varying float vTail, vMote, vHead, vValid;
+      void main() {
+        float t = uHead - aTail * 0.83;
+        vValid = step(0.0, t);
+        t = clamp(t, 0.0, 1.0);
+        float angle = -3.03 + 11.9 * t;
+        float radius = mix(2.68, 0.73, pow(t, 1.22));
+        vec3 p = vec3(
+          0.19 + cos(angle) * radius,
+          -1.57 + 4.06 * t + 0.13 * sin(angle),
+          0.12 + sin(angle) * radius * 0.77
+        );
+        vMote = step(0.24, position.x);
+        vHead = 1.0 - step(0.0001, aTail);
+        float scatter = (0.019 + 0.102 * sqrt(aTail)) * vMote * (1.0 - vHead);
+        p += (position * 2.0 - 1.0) * scatter;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        vTail = aTail;
+        float size = mix(12.0 + 9.0 * position.y, 1.5 + 3.8 * position.z, vMote);
+        gl_PointSize = uDpr * mix(size, 38.0, vHead);
+      }`,
+    fragmentShader: `
+      uniform float uOpacity;
+      varying float vTail, vMote, vHead, vValid;
+      void main() {
+        vec2 p = (gl_PointCoord - 0.5) * 2.0;
+        float radius = length(p);
+        float radiusSquared = dot(p, p);
+        float haze = exp(-3.8 * radiusSquared) * (1.0 - smoothstep(0.76, 1.0, radius));
+        vec2 crosslight = exp(-20.0 * abs(p)) * exp(-3.7 * abs(p.yx));
+        float star = exp(-10.0 * radiusSquared) + 0.45 * (crosslight.x + crosslight.y);
+        float fade = pow(1.0 - vTail, 0.85) * uOpacity * vValid;
+        vec3 hue = mix(vec3(0.91, 0.90, 1.0), vec3(0.48, 0.37, 0.82), min(1.0, vTail * 1.7));
+        float glow = mix(haze * mix(0.26, 0.65, vMote), star + 1.5 * exp(-26.0 * radiusSquared), vHead);
+        gl_FragColor = vec4(hue, glow * fade);
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
   });
   const castleCometPoints = new THREE.Points(cometGeo, cometMat);
   castleCometPoints.frustumCulled = false;
@@ -630,61 +675,17 @@ export function createShowcaseController(
     const cTmp = new THREE.Color();
 
     if (sceneId === "orbit") {
-      const hull = new THREE.Color("#b9d4db");
-      const thermalFoil = new THREE.Color("#e8b884");
-      const cells = new THREE.Color("#398bf2");
-      const ice = new THREE.Color("#99edff");
-      const hullCount = Math.floor(maxPoints * 0.51);
-      const wingEnd = Math.floor(maxPoints * 0.85);
-      for (let i = 0; i < maxPoints; i++) {
-        pha[i] = rng();
-        if (i < hullCount) {
-          const section = i % STATION_RADII.length;
-          const center = (section - 3) * STATION_PITCH;
-          const radius = STATION_RADII[section]!;
-          const angle = rng() * TWO_PI;
-          const x = (rng() * 2 - 1) * 0.268;
-          const cap = (section === 0 || section === 6) && rng() < 0.18;
-          const r = cap ? Math.sqrt(rng()) * radius * 0.82
-            : radius * (1 - 0.18 * THREE.MathUtils.smoothstep(Math.abs(x), 0.215, 0.265));
-          pos[i * 3] = center + (cap ? (section === 0 ? -0.266 : 0.266) : x);
-          pos[i * 3 + 1] = Math.cos(angle) * r;
-          pos[i * 3 + 2] = Math.sin(angle) * r;
-          aux[i * 3] = section;
-          // Warm insulation on collar bands leaves the cool pressure hull legible.
-          const insulation = Math.abs(x) > 0.192 && Math.abs(x) < 0.228;
-          const light = 0.20 + 0.66 * Math.max(0, Math.cos(angle - 0.53));
-          cTmp.copy(insulation ? thermalFoil : hull).multiplyScalar(light * (0.76 + 0.24 * rng()));
-          siz[i] = 2.0 + 1.7 * rng();
-        } else if (i < wingEnd) {
-          const section = i % 2 === 0 ? 1 : 5;
-          const side = i % 4 < 2 ? -1 : 1;
-          const half = i % 8 < 4 ? -1 : 1;
-          const row = Math.floor(rng() * 7);
-          const h = 0.47 + (row + 0.07 + rng() * 0.86) * 1.02 / 7;
-          pos[i * 3] = (section - 3) * STATION_PITCH + half * (0.04 + rng() * 0.30);
-          pos[i * 3 + 1] = side * h;
-          pos[i * 3 + 2] = 0.11 * side * h;
-          aux[i * 3] = section;
-          cTmp.copy(cells).lerp(ice, row / 18).multiplyScalar(0.45 + 0.50 * rng());
-          siz[i] = 1.8 + 1.4 * rng();
-        } else {
-          rol[i] = 2;
-          aux[i * 3] = rng();
-          aux[i * 3 + 1] = Math.sqrt(rng());
-          aux[i * 3 + 2] = rng() * TWO_PI;
-          cTmp.copy(ice);
-          siz[i] = 2.2 + 2.4 * rng();
-        }
-        col[i * 3] = cTmp.r;
-        col[i * 3 + 1] = cTmp.g;
-        col[i * 3 + 2] = cTmp.b;
-      }
+      fillOrbitParticles(pos, col, siz, pha, rol, aux, rng);
     } else if (sceneId === "rose") {
-      if (!rosePetals) {
-        rosePetals = new THREE.Mesh(createRoseGeometry(), surfaceMat);
-        rosePetals.frustumCulled = false;
-        group.add(rosePetals);
+      if (!roseDust) {
+        roseDust = new THREE.Points(createRoseGeometry(maxPoints * 10, seed ^ 0x5e42d), roseDustMat);
+        roseDust.frustumCulled = false;
+        const mist = new THREE.Points(roseDust.geometry, roseMistMat);
+        mist.frustumCulled = false;
+        mist.renderOrder = 1;
+        roseDust.renderOrder = 2;
+        roseDust.add(mist);
+        group.add(roseDust);
       }
       const point = new THREE.Vector3();
       for (let i = 0; i < maxPoints; i++) {
@@ -696,13 +697,15 @@ export function createShowcaseController(
     } else if (sceneId === "castle") {
       const shell = fillCastleGeometry(pos, col, siz, rng, !castleShell);
       if (shell) {
-        castleShell = new THREE.Mesh(shell, surfaceMat);
+        castleShell = new THREE.Mesh(shell, castleMat);
         castleShell.frustumCulled = false;
         group.add(castleShell);
       }
+      const buildingCount = castleBuildingPointCount(maxPoints);
       for (let i = 0; i < maxPoints; i++) {
         pha[i] = rng();
         // Offsets for the rack-focus opening stay independent of the architecture.
+        rol[i] = i < buildingCount ? 0 : 1;
         aux[i * 3] = (rng() - 0.5) * 2.8;
         aux[i * 3 + 1] = (rng() - 0.5) * 2.4;
         aux[i * 3 + 2] = (rng() - 0.5) * 2.4;
@@ -911,10 +914,11 @@ export function createShowcaseController(
     fillSceneParticles(params.sceneId);
     const meta = getShowcaseSceneMeta(params.sceneId);
     const isPreview = params.mode === "preview";
-    const t = isPreview
-      ? (params.previewSeconds ?? (params.ambientPhase / TWO_PI) * meta.durationSeconds) %
-        meta.durationSeconds
-      : Math.min(meta.durationSeconds, Math.max(0, params.localSeconds));
+    const cueDuration = CUE_SHEET_SECONDS[params.sceneId];
+    const elapsed = isPreview
+      ? (params.previewSeconds ?? (params.ambientPhase / TWO_PI) * cueDuration)
+      : THREE.MathUtils.clamp(params.localSeconds, 0, meta.durationSeconds);
+    const t = isPreview ? elapsed % cueDuration : elapsed / meta.durationSeconds * cueDuration;
 
     // Reset transforms before per-scene pose
     group.position.set(0, STAGE_CENTER_Y, 0);
@@ -932,7 +936,9 @@ export function createShowcaseController(
     // Frame the heart independently of the wide band of water beneath it.
     stageMat.uniforms["uSeaScale"]!.value = Math.min(1, distance * safeSlope / (3.65 + 3.05 * safeSlope) / playScale);
 
-    stageMat.uniforms["uTime"]!.value = t;
+    // Keep continuous motion, including sparkles and heartbeats, at its natural cadence.
+    stageMat.uniforms["uTime"]!.value = elapsed;
+    stageMat.uniforms["uCueTime"]!.value = t;
     stageMat.uniforms["uSceneIndex"]!.value = meta.index;
     stageMat.uniforms["uOpacity"]!.value = isPreview ? 0.86 : 1.0;
     stageMat.uniforms["uBokehBlur"]!.value = 0;
@@ -942,7 +948,7 @@ export function createShowcaseController(
 
     orbitRig.visible = false;
     roseShowcaseBox.visible = false;
-    if (rosePetals) rosePetals.visible = params.sceneId === "rose";
+    if (roseDust) roseDust.visible = params.sceneId === "rose";
     if (castleShell) castleShell.visible = params.sceneId === "castle";
     castleCometPoints.visible = false;
     umbrellaKoiPoints.visible = false;
@@ -960,61 +966,45 @@ export function createShowcaseController(
         : params.mode === "expanding"
           ? THREE.MathUtils.lerp(fullStation, assemblyStart, params.expandProgress)
           : Math.min(fullStation, assemblyStart + t * 1.58);
-      orbitLineMat.opacity = 0.84 * (1 - THREE.MathUtils.smoothstep(params.collectProgress, 0, 0.58));
-      orbitRingGroups.forEach((rg, idx) => {
-        const dir = idx % 2 === 0 ? 1 : -1;
-        rg.rotation.y = t * dir * (0.16 + idx * 0.045);
-      });
       if (isPreview || params.reducedMotion) {
-        group.rotation.set(0.28, t * 0.35, -0.18);
-        beamConeMat.uniforms["uBeamIntensity"]!.value = 0.35;
+        group.rotation.set(0.06, 0.68 + (params.reducedMotion ? 0 : Math.sin(t * 0.40) * 0.16), -0.23);
+        beamConeMat.uniforms["uBeamIntensity"]!.value = 0.10;
       } else {
-        // 0..3s angled spire -> 3..5s pivot -> 5..8s wormhole -> 8.5..10.6s left focal beam -> 11..12s reset
-        const toTunnel = THREE.MathUtils.smoothstep(t, 2.6, 5.0);
-        const resetTurn = THREE.MathUtils.smoothstep(t, 10.8, 12.0);
-        const tunnelWeight = toTunnel * (1 - resetTurn);
-        group.rotation.z = THREE.MathUtils.lerp(0.62, 0.0, tunnelWeight);
-        group.rotation.y = THREE.MathUtils.lerp(0.45, 0.08, tunnelWeight) + Math.sin(t * 0.5) * 0.08;
-        group.rotation.x = THREE.MathUtils.lerp(0.24, 0.06, tunnelWeight);
-
+        // Track along the spindle, then fly back to the near muzzle as the beam opens.
+        const sideView = THREE.MathUtils.smoothstep(t, 0.9, 7.3);
+        const closeMouth = THREE.MathUtils.smoothstep(t, 8.1, 11.1);
+        const landscape = THREE.MathUtils.smoothstep(camera.aspect, 0.87, 1.45);
+        const dolly = closeMouth * landscape;
+        group.rotation.set(0.10 + 0.06 * Math.sin(t * 0.40),
+          1.02 - 0.94 * sideView + 0.85 * closeMouth,
+          -0.58 + 0.58 * sideView - 0.19 * closeMouth);
+        group.scale.multiplyScalar(1 + 0.45 * dolly);
+        group.position.x += 2.10 * dolly;
+        group.position.y += progress * (0.18 + 0.83 * dolly);
         const beamOn =
           THREE.MathUtils.smoothstep(t, 8.2, 9.0) *
-          (1 - THREE.MathUtils.smoothstep(t, 10.4, 11.3));
+          (1 - THREE.MathUtils.smoothstep(t, 10.8, 11.9));
         beamConeMat.uniforms["uBeamIntensity"]!.value = beamOn;
         auroraBoost += beamOn * 0.35;
       }
     } else if (params.sceneId === "rose") {
       roseShowcaseBox.visible = true;
-      roseBoxMat.opacity = isPreview ? 0.28 : 0.42;
-      // Exact 1 full revolution over 9s: 2*PI * t / 9
-      group.rotation.y = (TWO_PI * t) / 9.0;
-      group.rotation.x = 0.08;
+      roseBoxMat.opacity = isPreview ? 0.18 : 0.27;
+      group.rotation.y = TWO_PI * t / cueDuration;
+      group.rotation.x = -0.31;
     } else if (params.sceneId === "castle") {
+      // Lift the viewing angle from the tree's overhead orbit to the facade.
+      const push = isPreview || params.reducedMotion ? 0 : THREE.MathUtils.smoothstep(t, 2.2, 12.1);
+      group.rotation.x = -0.49;
+      group.rotation.y = -0.51 + (isPreview ? 0.055 * Math.sin(t * 0.45) : 0.07 * push);
+      group.scale.multiplyScalar(0.95 + 0.12 * push);
       if (!isPreview) {
-        const blur = 1 - THREE.MathUtils.smoothstep(t, 0.15, 2.05);
-        stageMat.uniforms["uBokehBlur"]!.value = params.reducedMotion ? blur * 0.3 : blur;
-
-        // 4.8..12.2s spiraling white-blue shooting star around main spire
-        if (t >= 4.6 && t <= 12.5) {
-          castleCometPoints.visible = true;
-          const uHead = Math.min(1, (t - 4.6) / 7.2);
-          const posAttr = cometGeo.getAttribute("position") as THREE.BufferAttribute;
-          for (let k = 0; k < COMET_TRAIL_COUNT; k++) {
-            const u = Math.max(0, uHead - (k / COMET_TRAIL_COUNT) * 0.28);
-            const spiralAng = u * TWO_PI * 2.85 - Math.PI * 0.5;
-            const r = (1 - u * 0.78) * 1.45 + 0.16;
-            const y = -1.25 + u * 3.25;
-            posAttr.setXYZ(k, Math.cos(spiralAng) * r, y, Math.sin(spiralAng) * r);
-          }
-          posAttr.needsUpdate = true;
-          cometGeo.setDrawRange(0, Math.min(COMET_TRAIL_COUNT, Math.ceil(uHead * COMET_TRAIL_COUNT / 0.28)));
-          cometMat.uniforms["uOpacity"]!.value =
-            THREE.MathUtils.smoothstep(t, 4.6, 5.2) *
-            (1 - THREE.MathUtils.smoothstep(t, 11.8, 12.5)) *
-            0.95;
-        }
-      } else {
-        group.rotation.y = Math.sin(t * 0.45) * 0.32;
+        const blur = 1 - THREE.MathUtils.smoothstep(t, 0.25, 2.15);
+        stageMat.uniforms["uBokehBlur"]!.value = params.reducedMotion ? blur * .26 : blur;
+        castleCometPoints.visible = t > 4.35 && t < 12.85 && params.mode !== "collecting";
+        cometMat.uniforms["uHead"]!.value = THREE.MathUtils.clamp((t - 4.35) / 7.65, 0, 1);
+        cometMat.uniforms["uOpacity"]!.value = THREE.MathUtils.smoothstep(t, 4.35, 4.85)
+          * (1 - THREE.MathUtils.smoothstep(t, 11.95, 12.85));
       }
     } else if (params.sceneId === "umbrella") {
       umbrellaKoiPoints.visible = true;
@@ -1033,8 +1023,8 @@ export function createShowcaseController(
       for (let k = 0; k < KOI_COUNT; k++) {
         const orbitR = 1.85 + (k % 3) * 0.34;
         const speed = (k % 2 === 0 ? 1 : -1) * (0.62 + (k % 3) * 0.11);
-        const theta = t * speed + (k / KOI_COUNT) * TWO_PI;
-        const fishY = 0.38 + Math.sin(t * 1.2 + k * 1.1) * 0.52 + ascentProgress * 2.1;
+        const theta = elapsed * speed + (k / KOI_COUNT) * TWO_PI;
+        const fishY = 0.38 + Math.sin(elapsed * 1.2 + k * 1.1) * 0.52 + ascentProgress * 2.1;
         const cx = Math.cos(theta) * orbitR;
         const cz = Math.sin(theta) * orbitR;
         const tangentAngle = theta + (speed > 0 ? Math.PI * 0.5 : -Math.PI * 0.5);
@@ -1045,7 +1035,7 @@ export function createShowcaseController(
           const idx = k * POINTS_PER_KOI + p;
           const lx = koiBaseLocal[p * 3]!;
           const ly = koiBaseLocal[p * 3 + 1]!;
-          const tailSway = Math.sin(t * 6.5 - p * 0.22 + k) * (p / POINTS_PER_KOI) * 0.09;
+          const tailSway = Math.sin(elapsed * 6.5 - p * 0.22 + k) * (p / POINTS_PER_KOI) * 0.09;
           const lz = koiBaseLocal[p * 3 + 2]! + tailSway;
           koiPosAttr.setXYZ(
             idx,
@@ -1071,7 +1061,7 @@ export function createShowcaseController(
       const fadeIn = isPreview ? 1 : THREE.MathUtils.smoothstep(t, 0.05, 1.9);
       stageMat.uniforms["uOpacity"]!.value = isPreview ? 0.88 : fadeIn;
       // Double-beat subtle pulse
-      const beatPhase = (t * 1.15) % 1;
+      const beatPhase = (elapsed * 1.15) % 1;
       const beat =
         Math.exp(-Math.pow((beatPhase - 0.14) * 12, 2)) +
         0.6 * Math.exp(-Math.pow((beatPhase - 0.32) * 14, 2));
@@ -1138,6 +1128,11 @@ export function createShowcaseController(
       const clamped = Math.max(1200, nextMaxPoints);
       if (clamped === maxPoints) return;
       maxPoints = clamped;
+      if (roseDust) {
+        group.remove(roseDust);
+        roseDust.geometry.dispose();
+        roseDust = undefined;
+      }
       allocatePointBuffers(maxPoints);
     },
     getFilledSceneId: () => activeFilledScene,
@@ -1147,13 +1142,15 @@ export function createShowcaseController(
       stageGeo.dispose();
       stageMat.dispose();
       disposableAuxGeos.forEach((g) => g.dispose());
-      orbitLineMat.dispose();
       stationLineMat.dispose();
-      skinMat.dispose();
+      symbolMat.dispose();
       beamConeMat.dispose();
       roseBoxMat.dispose();
-      rosePetals?.geometry.dispose();
+      roseDust?.geometry.dispose();
+      roseDustMat.dispose();
+      roseMistMat.dispose();
       castleShell?.geometry.dispose();
+      castleMat.dispose();
       surfaceMat.dispose();
       cometMat.dispose();
       koiMat.dispose();

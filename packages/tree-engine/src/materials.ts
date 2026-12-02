@@ -89,6 +89,7 @@ export function createAuroraSkyMaterial(
       },
       uAuroraAccent: { value: new THREE.Color(preset.auroraBandAccentHex) },
       uStageDim: { value: 0.0 },
+      uNightBackdrop: { value: 0.0 },
       uAuroraBoost: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
@@ -110,6 +111,7 @@ export function createAuroraSkyMaterial(
       uniform vec3 uAuroraSecondary;
       uniform vec3 uAuroraAccent;
       uniform float uStageDim;
+      uniform float uNightBackdrop;
       uniform float uAuroraBoost;
 
       varying vec2 vUv;
@@ -166,7 +168,10 @@ export function createAuroraSkyMaterial(
         float stageSpot = 1.0 - smoothstep(0.10, 0.78, length(vec2((vUv.x - 0.5) * 1.3, vUv.y - 0.48)));
         color *= (1.0 - uStageDim * stageSpot * 0.52);
 
-        gl_FragColor = vec4(color, 1.0);
+        vec2 distanceFromCenter = (vUv - vec2(0.5, 0.55)) * vec2(min(uAspect, 1.6), 1.0);
+        float vignette = 1.0 - smoothstep(0.0, 0.84, length(distanceFromCenter));
+        vec3 night = mix(vec3(0.064, 0.067, 0.078), vec3(0.121, 0.122, 0.139), vignette);
+        gl_FragColor = vec4(mix(color, night, uNightBackdrop), 1.0);
       }
     `,
     depthTest: false,
@@ -182,11 +187,13 @@ export function createStarfieldMaterial(
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
+      uVisibility: { value: 1.0 },
       uPhase: { value: 0 },
       uPixelRatio: { value: pixelRatio },
       uScaleFactor: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
+      uniform float uVisibility;
       uniform float uPhase;
       uniform float uPixelRatio;
       uniform float uScaleFactor;
@@ -202,7 +209,7 @@ export function createStarfieldMaterial(
       void main() {
         vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
         vColor = aColor;
-        vAlpha = (0.50 + 0.50 * sin(2.0 * uPhase + aPhase)) * 0.76;
+        vAlpha = (0.50 + 0.50 * sin(2.0 * uPhase + aPhase)) * 0.76 * uVisibility;
         vBokeh = 0.0;
 
         float pointSize = aSize * uPixelRatio * uScaleFactor * (12.5 / max(2.0, -mvPosition.z));
@@ -228,12 +235,14 @@ export function createCrystalSnowflakeMaterial(): THREE.ShaderMaterial {
       uPhase: { value: 0 },
       uReveal: { value: 1.0 },
       uCenterClear: { value: 0.0 },
+      uVisibility: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
       uniform float uProgress;
       uniform float uPhase;
       uniform float uReveal;
       uniform float uCenterClear;
+      uniform float uVisibility;
 
       attribute vec3 aSnowOrigin;
       attribute vec4 aSnowParams; // [fallSeed, swayAmp, worldSize, spinHarmonic]
@@ -280,7 +289,7 @@ export function createCrystalSnowflakeMaterial(): THREE.ShaderMaterial {
 
         vFlakeUv = (uv - 0.5) * 2.0;
         vColor = aSnowColor;
-        vAlpha = fadeIn * fadeOut * snowReveal * stageClear * 0.92;
+        vAlpha = fadeIn * fadeOut * snowReveal * stageClear * 0.92 * uVisibility;
 
         gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
       }

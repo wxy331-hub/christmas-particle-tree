@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import {
   PresetId,
+  getShowcaseSceneMeta,
   QualityTier,
   QUALITY_BUDGETS,
   ShowcaseSceneId,
@@ -597,6 +598,8 @@ export function createScene(
     return 0.65 * Math.sin(Math.PI * t);
   }
 
+  let lastShowcaseBackdrop = 0;
+
   function renderAt(seconds: number, nowMsForEffects?: number): void {
     if (contextLost || disposed) return;
     scatterDirty = false;
@@ -610,16 +613,34 @@ export function createScene(
     treeGroup.rotation.y = state.treeRotationY;
     vortexGroup.rotation.y = state.vortexRotationY;
 
-    const showcaseMode = scatterState.showcase?.mode ?? "hidden";
+    const showcaseState = scatterState.showcase;
+    const showcaseMode = showcaseState?.mode ?? "hidden";
+    // Keep the artwork's dark stage through a manual return, then dissolve it
+    // as the scattered particles come back together into the tree.
+    let nightBackdrop = lastShowcaseBackdrop * THREE.MathUtils.smoothstep(sProgress, 0, 1);
+    if (showcaseState && showcaseMode !== "hidden") {
+      const usesNightStage = getShowcaseSceneMeta(showcaseState.sceneId).backdrop === "night";
+      const progress = showcaseMode === "expanding" ? showcaseState.expandProgress
+        : showcaseMode === "collecting" ? 1 - showcaseState.collectProgress
+        : showcaseMode === "playing" ? 1 : 0;
+      nightBackdrop = usesNightStage ? 0.38 + 0.62 * THREE.MathUtils.smoothstep(progress, 0, 1) : 0;
+      lastShowcaseBackdrop = nightBackdrop;
+    } else if (sProgress <= 0) {
+      lastShowcaseBackdrop = 0;
+    }
+    auroraMat.uniforms["uNightBackdrop"]!.value = nightBackdrop;
+    crystalSnowMat.uniforms["uVisibility"]!.value = 1 - nightBackdrop;
+    starfieldMat.uniforms["uVisibility"]!.value = 1 - nightBackdrop * 0.84;
+    if (crystalSnowMesh) crystalSnowMesh.visible = nightBackdrop < 0.999;
     const isFullShowcase =
       showcaseMode === "expanding" ||
       showcaseMode === "playing" ||
       showcaseMode === "collecting";
-    const scatterDim = isFullShowcase
+    const scatterDim = (isFullShowcase
       ? 0.34
       : showcaseMode === "preview"
         ? 0.66
-        : 1.0;
+        : 1.0) * (1 - nightBackdrop);
 
     foliageMat.uniforms["uPhase"]!.value = state.phase;
     ribbonMat.uniforms["uPhase"]!.value = state.phase;

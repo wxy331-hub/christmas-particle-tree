@@ -519,6 +519,7 @@ function syncShowcaseHudUI(scrollTabIntoView = false): void {
   const inShowcase =
     !webglDegraded && phase !== "TREE" && phase !== "REFORM";
   stageEl.classList.toggle("is-showcase-open", inShowcase);
+  stageEl.classList.toggle("has-night-backdrop", inShowcase && meta.backdrop === "night");
   stageEl.classList.toggle(
     "is-showcase-playing",
     phase === "EXPAND" || phase === "PLAY"
@@ -650,6 +651,8 @@ function syncGestureHintBar(): void {
   }
 }
 
+let lastExpTickMs: number | null = null;
+
 function syncExperienceFrozenState(): void {
   const shouldFreeze =
     dialogEl.open ||
@@ -662,6 +665,7 @@ function syncExperienceFrozenState(): void {
     currentGestureArmed = false;
     awaitingUprightFingers = false;
   }
+  if (shouldFreeze !== experienceMachine.isFrozen()) lastExpTickMs = null;
   experienceMachine.setFrozen(shouldFreeze);
 }
 
@@ -1274,7 +1278,6 @@ try {
 }
 
 // --- Foreground Experience Loop syncing 7-State Machine -> TreeEngine ---
-let lastExpTickMs: number | null = null;
 let lastSyncedRipple = 0;
 
 if (typeof ResizeObserver !== "undefined") {

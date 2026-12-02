@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import { createScene } from "../src/renderer";
+import { createShowcaseController } from "../src/showcase";
 import {
   buildEqualArcLengthUTable,
   computeCameraFraming,
@@ -272,9 +273,33 @@ describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase",
     expect(computeProgressiveMask(0, 1.0, 0.90, 1.0, 0.095)).toBe(1);
   });
 
+  it("finishes the bouquet turn and the umbrella ascent within the five-second performance", () => {
+    const controller = createShowcaseController(new THREE.Scene(), 1200, TREE_PRESETS["aurora-snow"], 7, 1);
+    const camera = new THREE.PerspectiveCamera(40, 1.6);
+    camera.position.set(0, 4, 15);
+    const play = (sceneId: "rose" | "umbrella", seconds: number) => controller.update({
+      mode: "playing", sceneId, localSeconds: seconds, expandProgress: 1, collectProgress: 0, ambientPhase: 0,
+    }, camera);
+    try {
+      play("rose", 2.5);
+      expect(controller.group.rotation.y).toBeCloseTo(Math.PI);
+      play("rose", 5);
+      expect(controller.group.rotation.y).toBeCloseTo(TWO_PI);
+      play("umbrella", 0);
+      const startY = controller.group.position.y;
+      play("umbrella", 2.5);
+      expect(controller.group.position.y).toBe(startY);
+      play("umbrella", 4.75);
+      expect(controller.group.position.y).toBeGreaterThan(startY + 2);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("drives scatter, all 5 showcase scenes, collect arcs, and 5/5 emblems cleanly via createScene", () => {
     expect(SHOWCASE_SCENES).toHaveLength(5);
     let renderCalls = 0;
+    let backdrop = NaN;
     const fakeCanvas = {
       clientWidth: 800,
       clientHeight: 600,
@@ -295,8 +320,14 @@ describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase",
         setClearColor: () => {},
         setPixelRatio: () => {},
         setSize: () => {},
-        render: () => {
+        render: (root) => {
           renderCalls += 1;
+          for (const object of root.children) {
+            if (object instanceof THREE.Mesh && object.material instanceof THREE.ShaderMaterial) {
+              const mix = object.material.uniforms["uNightBackdrop"];
+              if (mix) backdrop = mix.value;
+            }
+          }
         },
         dispose: () => {},
       },
@@ -304,6 +335,7 @@ describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase",
 
     scene.renderAt(0);
     expect(renderCalls).toBe(1);
+    expect(backdrop).toBe(0);
 
     // Cycle through all 5 showcase scenes in preview, playing, and collecting modes
     for (const meta of SHOWCASE_SCENES) {
@@ -327,6 +359,7 @@ describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase",
           collectProgress: 0,
         },
       });
+      expect(backdrop).toBe(meta.backdrop === "night" ? 1 : 0);
       scene.setScatterState({
         scatterProgress: 1,
         showcase: {
@@ -346,6 +379,7 @@ describe("tree-engine seamless 10s timeline, aurora posters & 5-scene showcase",
     scene.setCollectedScenes(SHOWCASE_SCENES.map((s) => s.id));
     scene.setScatterState({ scatterProgress: 0, reformRipple: 0.5 });
     expect(scene.getScatterProgress()).toBe(0);
+    expect(backdrop).toBe(0);
 
     scene.setPreset("aurora-snow");
     expect(scene.getPreset().id).toBe("aurora-snow");

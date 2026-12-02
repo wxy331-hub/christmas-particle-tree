@@ -200,7 +200,8 @@ export class FiveSceneExperienceMachine {
   }
 
   public tick(rawDtSec: number): ExperienceSnapshot {
-    const dt = this.frozen ? 0 : Math.min(0.15, Math.max(0, rawDtSec));
+    const elapsed = this.frozen || !Number.isFinite(rawDtSec) ? 0 : Math.max(0, rawDtSec);
+    const dt = Math.min(0.15, elapsed);
 
     if (this.reformRippleElapsedSec !== null && !this.frozen) {
       this.reformRippleElapsedSec += dt;
@@ -237,7 +238,8 @@ export class FiveSceneExperienceMachine {
       case "PLAY": {
         this.scatterProgress = 1;
         const meta = getShowcaseSceneMeta(this.getSelectedSceneId());
-        this.playLocalSeconds += dt;
+        // The five-second performance follows foreground time even on slow frames.
+        this.playLocalSeconds += elapsed;
         if (this.playLocalSeconds >= meta.durationSeconds) {
           this.playLocalSeconds = meta.durationSeconds;
           // Immediately credit badge collection on natural completion

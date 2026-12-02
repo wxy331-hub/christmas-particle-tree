@@ -31,29 +31,30 @@ describe("orbital station playback", () => {
     expect(update("playing", 0, true)).toBe(7);
   });
 
-  it("reveals successive modules before firing the beam, with hull and edges following the particle clock", () => {
+  it("reveals successive modules before firing the beam, with tracks and orbital symbols following the particle clock", () => {
     let sharedLayers = 0;
     controller.group.traverse(child => {
-      if (!(child instanceof THREE.Mesh || child instanceof THREE.LineSegments)) return;
+      if (!(child instanceof THREE.Points || child instanceof THREE.LineSegments)) return;
       const section = child.geometry.getAttribute("aSection");
       if (!section) return;
-      expect([...new Set(section.array)].sort()).toEqual([0, 1, 2, 3, 4, 5, 6]);
+      const indices = [...new Set(section.array)].sort();
+      expect(indices).toEqual(child instanceof THREE.Points ? [0, 1, 2, 3, 5, 6] : [0, 1, 2, 3, 4, 5, 6]);
       expect(child.material.uniforms.uStationBuild).toBe(stage.uniforms["uStationBuild"]);
       sharedLayers++;
     });
     expect(sharedLayers).toBe(2);
 
-    for (const [time, started] of [[0, 1], [0.4, 2], [1.8, 4]] as const) {
+    for (const [time, started] of [[0, 1], [0.17, 2], [0.75, 4]] as const) {
       const reveal = update("playing", time);
       expect(reveal).toBeGreaterThan(started - 1);
       expect(reveal).toBeLessThan(started);
       expect(stage.uniforms["uOrbitBeam"]!.value).toBe(0);
     }
-    expect(update("playing", 4.2)).toBe(7);
+    expect(update("playing", 1.75)).toBe(7);
     expect(stage.uniforms["uOrbitBeam"]!.value).toBe(0);
-    expect(update("playing", 9.4)).toBe(7);
+    expect(update("playing", 3.92)).toBe(7);
     expect(stage.uniforms["uOrbitBeam"]!.value).toBeCloseTo(1);
-    expect(update("collecting", 12)).toBe(7);
+    expect(update("collecting", 5)).toBe(7);
     expect(stage.uniforms["uOrbitBeam"]!.value).toBe(0);
   });
 });

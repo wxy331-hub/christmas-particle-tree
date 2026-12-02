@@ -16,18 +16,22 @@ export interface ShowcaseSceneMeta {
   subtitle: string;
   badgeLabel: string;
   durationSeconds: number;
+  backdrop?: "night";
   accentHex: string;
   secondaryHex: string;
 }
+
+const SHOWCASE_PLAY_SECONDS = 5;
 
 export const SHOWCASE_SCENES: readonly ShowcaseSceneMeta[] = [
   {
     id: "orbit",
     index: 0,
     title: "星际轨道",
-    subtitle: "同心星环流转，左侧星门迸发冰青光束",
+    subtitle: "银紫星环沿长轴舒展，光束穿过层层轨道",
     badgeLabel: "星轨",
-    durationSeconds: 12,
+    durationSeconds: SHOWCASE_PLAY_SECONDS,
+    backdrop: "night",
     accentHex: "#7BE8FF",
     secondaryHex: "#EEF9FF",
   },
@@ -35,9 +39,10 @@ export const SHOWCASE_SCENES: readonly ShowcaseSceneMeta[] = [
     id: "rose",
     index: 1,
     title: "永生玫瑰",
-    subtitle: "粒子凝成绯红花束，于晶莹展柜中恒久盛放",
+    subtitle: "粉白玫瑰聚成一束，在细线展框中缓缓转动",
     badgeLabel: "玫瑰",
-    durationSeconds: 9,
+    durationSeconds: SHOWCASE_PLAY_SECONDS,
+    backdrop: "night",
     accentHex: "#FF5C8A",
     secondaryHex: "#FFE4EC",
   },
@@ -47,7 +52,8 @@ export const SHOWCASE_SCENES: readonly ShowcaseSceneMeta[] = [
     title: "星尘城堡",
     subtitle: "梦幻散景对焦成塔，白蓝流星绕尖顶盘旋飞升",
     badgeLabel: "城堡",
-    durationSeconds: 13,
+    durationSeconds: SHOWCASE_PLAY_SECONDS,
+    backdrop: "night",
     accentHex: "#9BD8FF",
     secondaryHex: "#E9D5FF",
   },
@@ -57,7 +63,7 @@ export const SHOWCASE_SCENES: readonly ShowcaseSceneMeta[] = [
     title: "浮梦花伞",
     subtitle: "云边珠链轻摇，八尾粉金灵鱼伴花伞乘云升空",
     badgeLabel: "花伞",
-    durationSeconds: 15,
+    durationSeconds: SHOWCASE_PLAY_SECONDS,
     accentHex: "#FF9EC7",
     secondaryHex: "#F3E8FF",
   },
@@ -67,7 +73,7 @@ export const SHOWCASE_SCENES: readonly ShowcaseSceneMeta[] = [
     title: "心海流光",
     subtitle: "钻白立体心形搏动，薄纱流光汇入翻涌心海",
     badgeLabel: "心海",
-    durationSeconds: 15,
+    durationSeconds: SHOWCASE_PLAY_SECONDS,
     accentHex: "#FFFFFF",
     secondaryHex: "#FFD4EA",
   },

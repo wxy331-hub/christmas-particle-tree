@@ -1,224 +1,463 @@
-import { BufferGeometry, Color, Float32BufferAttribute, Vector3 } from "three";
+import {
+  BufferGeometry,
+  Color,
+  Float32BufferAttribute,
+  ShaderMaterial,
+  DoubleSide,
+  Vector3
+} from "three";
 
-const ivory = new Color("#DCEBFB");
-const stone = new Color("#96ABCC");
-const shadow = new Color("#617BA5");
-const blueSlate = new Color("#5088C4");
-const lavenderSlate = new Color("#827DAF");
-const ice = new Color("#AAE6FF");
-const gold = new Color("#FFC67A");
-const brass = new Color("#C58C58");
-const v = (x: number, y: number, z: number) => new Vector3(x, y, z);
+type Paint = { tint: Color; finish: number };
+const paint = (tint: string, finish: number): Paint => ({ tint: new Color(tint), finish });
+const silver = paint("#D5CCE5", 0);
+const lilac = paint("#ACB4DA", 0);
+const crystal = paint("#A8BFFF", 1);
+const slate = paint("#7B8DC9", 1);
+const rim = paint("#EEF1FF", 2);
+const recess = paint("#222738", 3);
+const base = paint("#505878", 4);
+const glass = paint("#6F92C8", 1);
+const vertex = (x: number, y: number, z: number) => new Vector3(x, y, z);
+export const castleBuildingPointCount = (count: number) => Math.floor(count * 0.64);
 
-/**
- * Allocate the existing point budget by surface area and trim length. Fine
- * architectural lines get evenly spaced samples even on the lowest quality tier.
- */
+export function createCastleMaterial(uniforms: ShaderMaterial["uniforms"], collectGLSL: string) {
+  return new ShaderMaterial({
+    side: DoubleSide,
+    vertexColors: true,
+    uniforms,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+    vertexShader: `
+      uniform float uCollect;
+      uniform vec3 uCollectTargetLocal;
+      attribute float aFinish;
+      varying vec3 vLocal, vNormal, vView, vTint;
+      varying float vFinish;
+      ${collectGLSL}
+      void main() {
+        vLocal = position;
+        vFinish = aFinish;
+        vTint = color;
+        vNormal = normalize(normalMatrix * normal);
+        vec3 collected = collectPosition(position, uCollect, uCollectTargetLocal);
+        vec4 mv = modelViewMatrix * vec4(collected, 1.0);
+        vView = -mv.xyz;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: `
+      uniform float uBokehBlur;
+      varying vec3 vLocal, vNormal, vView, vTint;
+      varying float vFinish;
+      void main() {
+        float grain = fract(dot(gl_FragCoord.xy, vec2(0.754878, 0.569841)));
+        if (grain < uBokehBlur) discard;
+        vec3 normal = normalize(vNormal);
+        vec3 view = normalize(vView);
+        if (dot(normal, view) < 0.0) normal = -normal;
+        vec3 reflected = reflect(-view, normal);
+        float y = vLocal.y;
+        float upper = smoothstep(-1.48, 0.86, y);
+        float angle = atan(reflected.x, reflected.z);
+        // A cut crystal returns the tall window lights in narrow vertical
+        // strips. Intersecting cuts split a few of the highlights into color.
+        float flute = sin(vLocal.x * 16.0 + vLocal.z * 12.0 + 0.28 * sin(y * 4.3));
+        float facet = angle + 0.21 * flute + 0.16 * sin(3.4 * y + 5.6 * vLocal.x);
+        float strip = pow(0.5 + 0.5 * cos(3.0 * facet + reflected.y * 1.4), 8.0);
+        float fine = pow(0.5 + 0.5 * cos(10.0 * facet - reflected.y * 1.8 + y * 0.95), 22.0);
+        float edge = pow(1.0 - clamp(dot(normal, view), 0.0, 1.0), 2.7);
+        float sky = 0.5 + 0.5 * reflected.y;
+        vec3 body = vTint * (0.12 + 0.26 * sky + 0.62 * strip) * mix(0.24, 1.12, upper);
+        vec3 prism = 0.5 + 0.5 * cos(vec3(0.05, 2.1, 4.3) + 9.0 * facet + 3.6 * y);
+        float enamel = 1.0 - smoothstep(0.01, 1.0, abs(vFinish - 1.0));
+        float caustic = pow(0.5 + 0.5 * cos(4.6 * facet + y * 3.1 - 1.3 * reflected.y), 7.0);
+        float flare = pow(max(0.0, cos(13.0 * facet + y * 2.5)), 20.0);
+        body += (0.13 + 0.58 * enamel) * prism * caustic * (0.36 + 0.64 * sky);
+        body += vec3(0.77, 0.82, 1.0) * (fine * 0.72 + edge * 0.38 + flare * 0.27) * (0.34 + 0.66 * upper);
+        if (vFinish > 1.5 && vFinish < 2.5) {
+          body = vTint * (0.36 + 0.71 * sky + 0.63 * strip) * mix(0.6, 1.0, upper);
+        } else if (vFinish > 3.5) {
+          body = vTint * (0.4 + 0.45 * sky) + prism * flare * 0.32;
+        } else if (vFinish > 2.5) {
+          body = vTint * (0.13 + 0.42 * sky + 0.55 * strip);
+        }
+        // In the ground shadow the towers and curtain wall disappear at
+        // different heights, leaving a handful of bright reflected edges.
+        float ground = smoothstep(-1.65, -0.55, y + 0.18 * sin(3.8 * vLocal.x + 3.1 * vLocal.z));
+        if (grain > 0.20 + 2.8 * ground) discard;
+        gl_FragColor = vec4(body * mix(0.02, 1.0, ground), 1.0);
+        #include <colorspace_fragment>
+      }`
+  });
+}
+
 export function fillCastleGeometry(
-  positions: Float32Array, colors: Float32Array, sizes: Float32Array,
-  rng: () => number, buildShell: boolean,
+  positions: Float32Array,
+  colors: Float32Array,
+  sizes: Float32Array,
+  rng: () => number,
+  buildShell: boolean
 ): BufferGeometry | undefined {
-  const features: {
-    a: Vector3; b: Vector3; c?: Vector3; color: Color; end: number;
-  }[] = [];
+  const features: { a: Vector3; b: Vector3; c?: Vector3; material: Paint; end: number }[] = [];
+  const vertices: number[] = [],
+    tints: number[] = [],
+    finishes: number[] = [];
+  const ab = vertex(0, 0, 0),
+    ac = vertex(0, 0, 0);
   let total = 0;
-  const ab = new Vector3();
-  const ac = new Vector3();
-  function triangle(a: Vector3, b: Vector3, c: Vector3, color: Color) {
-    const area = ab.subVectors(b, a).cross(ac.subVectors(c, a)).length() / 2;
-    if (area < 1e-8) return;
-    total += area;
-    features.push({ a, b, c, color, end: total });
+  function triangle(a: Vector3, b: Vector3, c: Vector3, material: Paint) {
+    const area = ab.subVectors(b, a).cross(ac.subVectors(c, a)).length() * 0.5;
+    if (area < 1e-7) return;
+    total += area * 0.36;
+    features.push({ a, b, c, material, end: total });
+    if (buildShell)
+      for (const p of [a, b, c]) {
+        vertices.push(p.x, p.y, p.z);
+        tints.push(material.tint.r, material.tint.g, material.tint.b);
+        finishes.push(material.finish);
+      }
   }
-  function quad(a: Vector3, b: Vector3, c: Vector3, d: Vector3, color: Color) {
-    triangle(a, b, c, color);
-    triangle(a, c, d, color);
+  function quad(a: Vector3, b: Vector3, c: Vector3, d: Vector3, material: Paint) {
+    triangle(a, b, c, material);
+    triangle(a, c, d, material);
   }
-  function line(a: Vector3, b: Vector3, color: Color, density = 0.10) {
-    total += a.distanceTo(b) * density;
-    features.push({ a, b, color, end: total });
+  function line(a: Vector3, b: Vector3, material: Paint, density = 0.085) {
+    const length = a.distanceTo(b);
+    if (length < 1e-7) return;
+    total += length * density;
+    features.push({ a, b, material, end: total });
+  }
+  function masonryBlock(
+    x: number,
+    z: number,
+    halfWidth: number,
+    halfDepth: number,
+    bottom: number,
+    top: number,
+    material: Paint
+  ) {
+    const a = vertex(x - halfWidth, bottom, z + halfDepth),
+      b = vertex(x + halfWidth, bottom, z + halfDepth),
+      c = vertex(x + halfWidth, bottom, z - halfDepth),
+      e = vertex(x - halfWidth, bottom, z - halfDepth);
+    const up = (p: Vector3) => vertex(p.x, top, p.z);
+    for (const [p, q] of [
+      [a, b],
+      [b, c],
+      [c, e],
+      [e, a]
+    ] as const)
+      quad(p, q, up(q), up(p), material);
+    quad(up(a), up(b), up(c), up(e), material);
   }
 
-  function tower(x: number, z: number, base: number, eave: number, radius: number, roof: number) {
-    const step = Math.PI / 4;
-    // One octagonal face looks straight towards the gate and the camera.
-    const corner = (side: number, y: number, r: number) => {
-      const a = (side - 0.5) * step;
-      return v(x + Math.sin(a) * r, y, z + Math.cos(a) * r);
+  // Profiles are revolved as independent glazed courses: plinth, shaft,
+  // projecting corbel table, parapet, lantern and a long needle finial.
+  type Course = [height: number, radius: number, material: Paint];
+  function revolveCourses(x: number, z: number, courses: Course[], sides: number) {
+    const point = (i: number, y: number, r: number) => {
+      const a = ((i - 0.5) * Math.PI * 2) / sides;
+      return vertex(x + r * Math.sin(a), y, z + r * Math.cos(a));
     };
-    for (let side = 0; side < 8; side++) {
-      const next = side + 1;
-      const angle = side * step;
-      const facing = Math.cos(angle);
-      const wallColor = facing > 0.5 ? stone : shadow;
-      const roofColor = side % 3 === 2 ? lavenderSlate : blueSlate;
-      quad(corner(side, base, radius), corner(next, base, radius),
-        corner(next, eave, radius), corner(side, eave, radius), wallColor);
-
-      // Flared eaves, a change of roof pitch, and a slender upper spire.
-      const roofBands = [[0, 1.27], [0.19, 0.84], [0.58, 0.33], [1, 0]] as const;
-      for (let band = 1; band < roofBands.length; band++) {
-        const [h0, r0] = roofBands[band - 1]!;
-        const [h1, r1] = roofBands[band]!;
-        const a = corner(side, eave + h0 * roof, r0 * radius);
-        const b = corner(next, a.y, r0 * radius);
-        const d = corner(side, eave + h1 * roof, r1 * radius);
-        quad(a, b, corner(next, d.y, r1 * radius), d, roofColor);
-        line(a, d, ice, 0.09);
-        if (band < 3) line(a, b, band === 1 ? ivory : blueSlate, 0.12);
+    for (let k = 1; k < courses.length; k++) {
+      const [y0, r0] = courses[k - 1]!,
+        [y1, r1, material] = courses[k]!;
+      for (let i = 0; i < sides; i++) {
+        const a = point(i, y0, r0),
+          b = point(i + 1, y0, r0),
+          c = point(i + 1, y1, r1),
+          d = point(i, y1, r1);
+        quad(a, b, c, d, material);
+        if (material === rim) line(d, c, rim, 0.08);
+        if (r0 > r1 * 1.12 && (i % 2 === 0 || sides <= 6)) line(a, d, crystal, 0.055);
       }
-      for (const y of [eave - 0.065, base + (eave - base) * 0.25]) {
-        line(corner(side, y, radius * 1.03), corner(next, y, radius * 1.03), ivory);
+    }
+  }
+  function lancetWindow(
+    cx: number,
+    z: number,
+    y: number,
+    halfWidth: number,
+    h: number,
+    material = glass
+  ) {
+    const p = (u: number, t: number, raise = 0) => vertex(cx + u, y + t, z + raise);
+    const outline = [
+      p(-halfWidth, 0),
+      p(halfWidth, 0),
+      p(halfWidth, h * 0.62),
+      p(halfWidth * 0.66, h * 0.83),
+      p(0, h),
+      p(-halfWidth * 0.66, h * 0.83),
+      p(-halfWidth, h * 0.62)
+    ];
+    const jamb = (a: Vector3) => vertex(cx + (a.x - cx) * 1.18, y + (a.y - y) * 1.06, z + 0.005);
+    for (let i = 0; i < outline.length; i++) {
+      const a = outline[i]!,
+        b = outline[(i + 1) % outline.length]!;
+      triangle(p(0, h * 0.45), a, b, material);
+      quad(a, b, jamb(b), jamb(a), lilac);
+      line(jamb(a), jamb(b), rim, 0.1);
+    }
+    line(p(0, 0, 0.002), p(0, h * 0.84, 0.002), lilac, 0.08);
+    const rib = Math.max(0.002, halfWidth * 0.051);
+    quad(
+      p(-rib, 0, 0.006),
+      p(rib, 0, 0.006),
+      p(rib, h * 0.8, 0.006),
+      p(-rib, h * 0.8, 0.006),
+      silver
+    );
+    quad(
+      p(-halfWidth, h * 0.49, 0.006),
+      p(halfWidth, h * 0.49, 0.006),
+      p(halfWidth, h * 0.49 + rib * 1.5, 0.006),
+      p(-halfWidth, h * 0.49 + rib * 1.5, 0.006),
+      lilac
+    );
+  }
+  function turret(
+    x: number,
+    z: number,
+    bottom: number,
+    eave: number,
+    radius: number,
+    roofHeight: number,
+    light: boolean
+  ) {
+    const shaft = light ? silver : lilac,
+      roof = light ? crystal : slate;
+    revolveCourses(
+      x,
+      z,
+      [
+        [bottom, radius * 0.9, shaft],
+        [bottom + 0.09, radius, base],
+        [eave - 0.18, radius, shaft],
+        [eave - 0.11, radius * 1.28, lilac],
+        [eave - 0.085, radius * 1.31, rim],
+        [eave - 0.025, radius * 1.21, silver],
+        [eave, radius * 1.3, rim],
+        [eave + 0.065 * roofHeight, radius * 1.25, roof],
+        [eave + 0.29 * roofHeight, radius * 0.77, roof],
+        [eave + 0.72 * roofHeight, radius * 0.27, crystal],
+        [eave + 0.82 * roofHeight, radius * 0.26, rim],
+        [eave + 0.9 * roofHeight, radius * 0.105, silver],
+        [eave + roofHeight, radius * 0.03, rim],
+        [eave + roofHeight * 1.09, 0, rim]
+      ],
+      12
+    );
+    if (radius > 0.1) {
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4,
+          xx = x + Math.sin(a) * radius * 0.96,
+          zz = z + Math.cos(a) * radius * 0.96;
+        const end = eave - 0.16,
+          start = bottom + 0.04;
+        const rr = radius * 0.065;
+        revolveCourses(
+          xx,
+          zz,
+          [
+            [start, rr * 1.6, silver],
+            [start + 0.05, rr, rim],
+            [end, rr, lilac],
+            [end + 0.045, rr * 1.7, rim]
+          ],
+          4
+        );
       }
-      if (facing < 0.5) continue;
-
-      // Amber lancet windows sit on three adjacent facets. The vertical
-      // mullion and pale stone surround survive the slow preview rotation.
-      const sill = base + (eave - base) * 0.43;
-      const h = (eave - base) * 0.38;
-      const w = radius * 0.21;
-      const surface = radius * Math.cos(step / 2) + 0.008;
-      const windowPoint = (horizontal: number, vertical: number) => v(
-        x + surface * Math.sin(angle) + horizontal * Math.cos(angle),
-        sill + vertical,
-        z + surface * facing - horizontal * Math.sin(angle),
+      lancetWindow(
+        x,
+        z + radius * 1.015,
+        eave - 0.48 * roofHeight - 0.09,
+        radius * 0.18,
+        Math.min(0.35, roofHeight * 0.4),
+        recess
       );
-      const outline = [windowPoint(-w, 0), windowPoint(w, 0), windowPoint(w, h * 0.65),
-        windowPoint(0, h), windowPoint(-w, h * 0.65)];
-      for (let j = 0; j < outline.length; j++) {
-        const a = outline[j]!, b = outline[(j + 1) % outline.length]!;
-        triangle(windowPoint(0, h * 0.42), a, b, brass);
-        line(a, b, gold, 0.13);
-      }
-      line(windowPoint(0, 0), windowPoint(0, h * 0.92), gold, 0.08);
     }
-    const tip = eave + roof;
-    line(v(x, tip - 0.035, z), v(x, tip + 0.115, z), gold, 0.19);
   }
-
-  tower(0, -0.32, -0.42, 0.61, 0.44, 1.08);
+  function gabledHall(
+    x: number,
+    z: number,
+    halfWidth: number,
+    halfDepth: number,
+    baseY: number,
+    eave: number,
+    peak: number,
+    roof: Paint
+  ) {
+    masonryBlock(x, z, halfWidth, halfDepth, baseY, eave, silver);
+    const p = (u: number, y: number, dz: number) => vertex(x + u, y, z + dz);
+    const front = halfDepth + 0.013,
+      back = -halfDepth - 0.013;
+    for (const side of [-1, 1]) {
+      const l = p(side * halfWidth * 1.09, eave - 0.015, front),
+        r = p(side * halfWidth * 1.09, eave - 0.015, back);
+      const high = p(0, peak, front),
+        highRear = p(0, peak, back);
+      quad(l, r, highRear, high, roof);
+      line(l, high, rim, 0.12);
+      line(l, r, crystal, 0.09);
+      for (let row = 1; row <= 4; row++)
+        line(l.clone().lerp(high, row / 5), r.clone().lerp(highRear, row / 5), roof, 0.045);
+    }
+    triangle(
+      p(-halfWidth, eave, front + 0.002),
+      p(halfWidth, eave, front + 0.002),
+      p(0, peak, front + 0.002),
+      slate
+    );
+    triangle(
+      p(-halfWidth * 0.79, eave + 0.024, front + 0.008),
+      p(halfWidth * 0.79, eave + 0.024, front + 0.008),
+      p(0, eave + (peak - eave) * 0.81, front + 0.008),
+      base
+    );
+    lancetWindow(
+      x,
+      z + front + 0.005,
+      eave + 0.018,
+      halfWidth * 0.22,
+      (peak - eave) * 0.65,
+      recess
+    );
+    line(p(0, peak, front), p(0, peak, back), rim, 0.15);
+    masonryBlock(x, z, halfWidth * 1.035, halfDepth * 1.03, eave - 0.07, eave - 0.035, rim);
+  }
+  // Low foreground curtain and pointed gate frame the much taller, offset keep.
+  masonryBlock(-0.08, -0.08, 1.5, 0.43, -1.72, -0.7, base);
   for (const sign of [-1, 1]) {
-    tower(sign * 0.49, -0.67, -0.52, 0.35, 0.16, 0.55);
-    tower(sign * 0.86, -0.06, -1.27, 0.09, 0.30, 0.78);
-    tower(sign * 1.38, 0.33, -1.32, -0.35, 0.235, 0.59);
-  }
-
-  // Lower curtain wings step forward to a gatehouse with a true open arch.
-  const floor = -1.34;
-  function facade(left: number, right: number, low: number, high: number, z: number, tint: Color) {
-    quad(v(left, low, z), v(right, low, z), v(right, high, z), v(left, high, z), tint);
-  }
-  function battlements(left: number, right: number, y: number, z: number, count: number) {
-    const width = (right - left) / count;
-    line(v(left, y - 0.05, z), v(right, y - 0.05, z), ivory, 0.13);
-    for (let i = 0; i < count; i++) {
-      const x = left + (i + 0.18) * width;
-      const end = x + 0.56 * width;
-      facade(x, end, y, y + 0.095, z, stone);
-      line(v(x, y + 0.095, z), v(end, y + 0.095, z), ivory, 0.14);
+    masonryBlock(sign * 1.02, 0.48, 0.65, 0.125, -1.68, -0.67, base);
+    masonryBlock(sign * 1.02, 0.48, 0.66, 0.14, -0.7, -0.64, lilac);
+    for (let i = 0; i < 11; i++)
+      masonryBlock(sign * (0.42 + i * 0.12), 0.54, 0.028, 0.062, -0.65, -0.56, lilac);
+    for (let i = 0; i < 4; i++) {
+      const x = sign * (0.48 + i * 0.25);
+      lancetWindow(x, 0.607, -1.65, 0.087, 0.69, recess);
+      masonryBlock(x + sign * 0.122, 0.6, 0.019, 0.045, -1.65, -0.69, base);
     }
   }
-  // The upper towers rise through the roof of a continuous inner keep.
-  const innerFront = 0.025;
-  facade(-0.67, 0.67, floor, -0.25, innerFront, shadow);
-  for (const side of [-1, 1]) {
-    const x = side * 0.67;
-    quad(v(x, floor, innerFront), v(x, floor, -0.82), v(x, -0.25, -0.82), v(x, -0.25, innerFront), stone);
-    quad(v(x, -0.25, innerFront), v(x, -0.25, -0.82),
-      v(side * 0.44, -0.11, -0.82), v(side * 0.44, -0.11, innerFront), blueSlate);
-    for (const offset of [0.25, 0.48]) {
-      const cx = side * offset;
-      facade(cx - 0.033, cx + 0.033, -0.64, -0.40, innerFront + 0.006, brass);
-      triangle(v(cx - 0.033, -0.40, innerFront + 0.006), v(cx + 0.033, -0.40, innerFront + 0.006),
-        v(cx, -0.34, innerFront + 0.006), gold);
-    }
+  gabledHall(-0.41, -0.12, 0.51, 0.5, -1.5, 0.22, 1.0, slate);
+  gabledHall(0.02, 0.49, 0.28, 0.34, -1.62, -0.51, 0.07, slate);
+  lancetWindow(0.02, 0.841, -1.54, 0.173, 0.91, recess);
+  gabledHall(0.69, -0.27, 0.33, 0.36, -1.44, -0.24, 0.27, crystal);
+  // Main watchtower has two lantern galleries separated by a long fluted neck.
+  revolveCourses(
+    0.29,
+    -0.13,
+    [
+      [-1.51, 0.32, base],
+      [-0.62, 0.31, lilac],
+      [0.25, 0.29, silver],
+      [0.31, 0.345, rim],
+      [0.4, 0.34, lilac],
+      [0.44, 0.35, rim],
+      [0.51, 0.225, silver],
+      [0.62, 0.18, lilac],
+      [1.19, 0.151, silver],
+      [1.26, 0.223, lilac],
+      [1.29, 0.244, rim],
+      [1.32, 0.19, silver],
+      [1.44, 0.166, lilac],
+      [1.49, 0.179, rim],
+      [1.64, 0.075, crystal],
+      [1.73, 0.057, rim],
+      [2.02, 0.02, silver],
+      [2.15, 0.012, rim],
+      [2.25, 0, rim]
+    ],
+    16
+  );
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4,
+      dx = Math.sin(a),
+      dz = Math.cos(a);
+    revolveCourses(
+      0.29 + 0.164 * dx,
+      -0.13 + 0.164 * dz,
+      [
+        [0.53, 0.024, lilac],
+        [0.6, 0.018, rim],
+        [1.2, 0.016, silver],
+        [1.28, 0.039, rim]
+      ],
+      5
+    );
+    revolveCourses(
+      0.29 + 0.156 * dx,
+      -0.13 + 0.156 * dz,
+      [
+        [1.42, 0.029, silver],
+        [1.47, 0.031, rim],
+        [1.58, 0.013, crystal],
+        [1.68, 0, rim]
+      ],
+      5
+    );
   }
-  quad(v(-0.44, -0.11, innerFront), v(0.44, -0.11, innerFront),
-    v(0.44, -0.11, -0.82), v(-0.44, -0.11, -0.82), blueSlate);
-  line(v(-0.67, -0.25, innerFront), v(0.67, -0.25, innerFront), ivory);
-  for (const side of [-1, 1]) {
-    const x1 = Math.min(side * 1.40, side * 0.46);
-    const x2 = Math.max(side * 1.40, side * 0.46);
-    facade(x1, x2, floor, -0.65, 0.36, stone);
-    quad(v(x1, -0.65, 0.36), v(x2, -0.65, 0.36),
-      v(x2, -0.65, 0.03), v(x1, -0.65, 0.03), shadow);
-    battlements(x1, x2, -0.65, 0.36, 5);
-    for (let row = 0; row < 3; row++) {
-      const y = floor + row * 0.16 + 0.09;
-      line(v(x1, y, 0.37), v(x2, y, 0.37), shadow, 0.055);
-      for (let x = x1 + 0.12 + (row % 2) * 0.13; x < x2; x += 0.26) {
-        line(v(x, y, 0.37), v(x, y + 0.15, 0.37), shadow, 0.05);
-      }
-    }
+  turret(-1.07, 0.19, -1.5, 0.38, 0.17, 0.58, true);
+  turret(-1.57, 0.56, -1.64, -0.61, 0.175, 0.39, false);
+  turret(1.53, 0.55, -1.68, -0.53, 0.186, 0.52, false);
+  turret(0.94, -0.05, -1.48, -0.03, 0.133, 0.58, true);
+  turret(0.52, -0.48, -0.43, 0.7, 0.12, 0.43, true);
+  turret(-0.81, -0.45, -0.66, 0.47, 0.12, 0.52, false);
+  turret(-0.12, -0.48, 0.17, 0.68, 0.083, 0.41, true);
+  turret(0.74, 0.42, -1.36, -0.27, 0.092, 0.36, true);
+  for (const sign of [-1, 1]) {
+    for (const z of [-0.56, 0.22]) turret(-0.41 + sign * 0.47, z, -0.52, 0.19, 0.046, 0.24, true);
+    turret(0.02 + sign * 0.285, 0.77, -1.39, -0.47, 0.054, 0.22, true);
   }
-  const gateZ = 0.64, gateTop = -0.35, spring = -0.98, halfArch = 0.285;
-  quad(v(-0.47, gateTop, gateZ), v(0.47, gateTop, gateZ),
-    v(0.47, gateTop, innerFront), v(-0.47, gateTop, innerFront), stone);
-  quad(v(-halfArch, floor, gateZ), v(halfArch, floor, gateZ),
-    v(halfArch, floor, innerFront), v(-halfArch, floor, innerFront), shadow);
-  facade(-0.47, -halfArch, floor, gateTop, gateZ, stone);
-  facade(halfArch, 0.47, floor, gateTop, gateZ, stone);
-  const archPoint = (t: number, r: number) => {
-    const x = Math.sin(t) * r;
-    // Two circular arcs meet at the central Gothic cusp.
-    const rise = Math.sqrt(Math.max(0, 4 * r * r - (r + Math.abs(x)) ** 2));
-    return v(x, spring + rise * 0.80, gateZ);
-  };
-  for (let k = 0; k < 16; k++) {
-    const t0 = -Math.PI / 2 + Math.PI * k / 16, t1 = t0 + Math.PI / 16;
-    const a = archPoint(t0, halfArch), b = archPoint(t1, halfArch);
-    quad(a, b, v(b.x, gateTop, gateZ), v(a.x, gateTop, gateZ), stone);
-    quad(a, b, v(b.x, b.y, gateZ - 0.16), v(a.x, a.y, gateZ - 0.16), shadow);
-    line(a, b, gold, 0.23);
-    line(archPoint(t0, halfArch + 0.044), archPoint(t1, halfArch + 0.044), ivory, 0.15);
-  }
-  for (const side of [-1, 1]) {
-    for (const [offset, color] of [[halfArch, gold], [halfArch + 0.044, ivory]] as const) {
-      line(v(side * offset, floor, gateZ), v(side * offset, spring, gateZ), color, 0.16);
-    }
-  }
-  battlements(-0.47, 0.47, gateTop, gateZ, 5);
-  for (let step = 0; step < 3; step++) {
-    const w = 0.36 + step * 0.09, y = floor - step * 0.055, z = gateZ + step * 0.12;
-    quad(v(-w, y, z), v(w, y, z), v(w, y, z + 0.12), v(-w, y, z + 0.12), shadow);
-    facade(-w, w, y - 0.055, y, z + 0.12, stone);
-    line(v(-w, y, z + 0.12), v(w, y, z + 0.12), ivory);
-  }
-
-  let index = 0, start = 0;
-  const point = new Vector3();
-  for (let i = 0; i < sizes.length; i++) {
-    const sample = (i + rng()) * total / sizes.length;
+  // Slender buttresses accent the long front facade rather than filling it with dots.
+  for (let i = 0; i < 5; i++) lancetWindow(-0.79 + i * 0.16, 0.388, -0.59, 0.046, 0.62, recess);
+  for (let i = 0; i < 5; i++) lancetWindow(-0.82 + i * 0.17, 0.389, 0.07, 0.048, 0.105, recess);
+  const point = vertex(0, 0, 0);
+  let index = 0,
+    start = 0;
+  const buildingCount = castleBuildingPointCount(sizes.length);
+  for (let i = 0; i < buildingCount; i++) {
+    const sample = ((i + rng()) * total) / buildingCount;
     while (sample >= features[index]!.end) {
       start = features[index]!.end;
       index++;
     }
-    const { a, b, c, color, end } = features[index]!;
-    if (c) {
-      const u = Math.sqrt(rng());
-      point.copy(b).lerp(c, rng()).lerp(a, 1 - u);
-    } else {
-      point.lerpVectors(a, b, (sample - start) / (end - start));
-    }
+    const { a, b, c, material, end } = features[index]!;
+    if (c)
+      point
+        .copy(b)
+        .lerp(c, rng())
+        .lerp(a, 1 - Math.sqrt(rng()));
+    else point.lerpVectors(a, b, (sample - start) / (end - start));
     point.toArray(positions, i * 3);
-    color.toArray(colors, i * 3);
-    sizes[i] = (c ? 2.9 : 3.8) + rng() * 1.4;
+    const light = (c ? 0.28 : 0.79) * (0.65 + 0.35 * rng());
+    colors[i * 3] = material.tint.r * light;
+    colors[i * 3 + 1] = material.tint.g * light;
+    colors[i * 3 + 2] = material.tint.b * light;
+    sizes[i] = (c ? 1.25 : 2.3) + rng() * 1.5;
+  }
+  // The Milky Way sweeps over the lower gate and behind the high lantern.
+  for (let i = buildingCount; i < sizes.length; i++) {
+    const t = rng(),
+      spread = rng() + rng() + rng() - 1.5;
+    const z = 1.39 - t * 2.83 + (rng() - 0.5) * 0.78;
+    point.set(
+      -1.2 + t * 2.96 + spread * (0.17 + 0.35 * t),
+      -1.63 + 4.38 * t + (rng() - 0.5) * 0.31,
+      z
+    );
+    point.toArray(positions, i * 3);
+    const val = 0.34 + 0.66 * rng();
+    colors[i * 3] = val * 0.86;
+    colors[i * 3 + 1] = val * 0.83;
+    colors[i * 3 + 2] = val;
+    sizes[i] = 2.7 + Math.pow(rng(), 2.1) * 9.4;
   }
   if (!buildShell) return;
-  const vertices: number[] = [];
-  const tints: number[] = [];
-  const light = v(-0.48, 0.70, 0.52).normalize();
-  for (const { a, b, c, color } of features) {
-    if (!c) continue;
-    const normal = ab.subVectors(b, a).cross(ac.subVectors(c, a)).normalize();
-    const shade = 0.22 + 0.36 * Math.max(0, normal.dot(light));
-    for (const p of [a, b, c]) {
-      vertices.push(p.x, p.y, p.z);
-      tints.push(color.r * shade, color.g * shade, color.b * shade);
-    }
-  }
   const shell = new BufferGeometry();
   shell.setAttribute("position", new Float32BufferAttribute(vertices, 3));
   shell.setAttribute("color", new Float32BufferAttribute(tints, 3));
+  shell.setAttribute("aFinish", new Float32BufferAttribute(finishes, 1));
+  shell.computeVertexNormals();
   return shell;
 }
