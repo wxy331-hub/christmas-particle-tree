@@ -637,8 +637,8 @@ export function createScene(
 
     starfieldMat.uniforms["uPhase"]!.value = state.phase;
     crystalSnowMat.uniforms["uProgress"]!.value = state.progress;
-    crystalSnowMat.uniforms["uTime"]!.value = safeSec;
-    auroraMat.uniforms["uTime"]!.value = safeSec;
+    crystalSnowMat.uniforms["uPhase"]!.value = state.phase;
+    auroraMat.uniforms["uPhase"]!.value = state.phase;
 
     updateCameraTransform();
 

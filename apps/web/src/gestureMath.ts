@@ -453,6 +453,17 @@ export class ShowcaseGestureRecognizer {
       this.fistStartMs = null;
     }
 
+    // Guard against thumb-index star pinch counting toward open-palm scatter or play
+    if (frame.posture === "pinch") {
+      this.treeOpenStartMs = null;
+      this.playReopenStartMs = null;
+      return {
+        intent: "none",
+        playArmed: this.playArmed,
+        inReturnCenterLock: this.returnToCenterLock,
+      };
+    }
+
     // 2. TREE phase: open palm >= 0.76 for 200ms -> "scatter"
     if (phase === "TREE") {
       if (!this.requireTreeOpenRelease && g >= 0.76) {

@@ -556,12 +556,13 @@ export function generateCrystalSnowflakeGeometry(
       ? 0.24 + rng() * 0.16
       : 0.13 + rng() * 0.12;
     const spinDir = rng() < 0.5 ? -1 : 1;
-    const spinSpeed = spinDir * (0.35 + rng() * 0.95);
+    // Integer harmonic of 10s loop phase so renderAt(0) === renderAt(10) identically
+    const spinHarmonic = spinDir * (1 + Math.floor(rng() * 2));
 
     params[i * 4] = fallSeed;
     params[i * 4 + 1] = swayAmp;
     params[i * 4 + 2] = worldSize;
-    params[i * 4 + 3] = spinSpeed;
+    params[i * 4 + 3] = spinHarmonic;
 
     phases[i] = rng() * TWO_PI;
     temp.copy(rng() < 0.65 ? icyWhite : rng() < 0.5 ? c0 : c1);

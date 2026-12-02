@@ -36,7 +36,7 @@ export type DecodedShareCardResult =
   | { kind: "unsupported-version"; message: string }
   | { kind: "invalid"; message: string };
 
-export function generateShareCardId(length = 10): string {
+export function generateShareCardId(length = 8): string {
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   let out = "";
@@ -81,7 +81,7 @@ export function encodeShareCardHash(
 ): string {
   const full: ShareCardV1Payload = {
     v: 1,
-    id: CARD_ID_REGEX.test(payload.id) ? payload.id : generateShareCardId(10),
+    id: CARD_ID_REGEX.test(payload.id) ? payload.id : generateShareCardId(8),
     presetId: payload.presetId,
     revealMode: payload.revealMode,
     headline: payload.headline,
@@ -147,24 +147,23 @@ export function resolveShareBaseUrl(
     return { baseUrl: normalizedConfigured, isPublicHttps: true };
   }
 
+  const stripCardRoute = (pathname: string): string => {
+    const withoutCard = pathname.replace(/\/c\/[^/]+\/?$/, "/");
+    return withoutCard.endsWith("/")
+      ? withoutCard
+      : withoutCard.replace(/\/[^/]*$/, "/");
+  };
+
   if (loc.protocol === "https:" && !isLocalOrPrivateHost(loc.hostname)) {
-    const cleanDir = loc.pathname.endsWith("/")
-      ? loc.pathname
-      : loc.pathname.replace(/\/[^/]*$/, "/");
     return {
-      baseUrl: `${loc.origin}${cleanDir}`,
+      baseUrl: `${loc.origin}${stripCardRoute(loc.pathname)}`,
       isPublicHttps: true,
     };
   }
 
   // Local preview fallback: explicitly marked isPublicHttps = false so UI warns sender clearly
-  const localDir = loc.pathname.startsWith("/c/")
-    ? "/"
-    : loc.pathname.endsWith("/")
-      ? loc.pathname
-      : loc.pathname.replace(/\/[^/]*$/, "/");
   return {
-    baseUrl: `${loc.origin}${localDir}`,
+    baseUrl: `${loc.origin}${stripCardRoute(loc.pathname)}`,
     isPublicHttps: false,
   };
 }
@@ -196,7 +195,7 @@ export function buildValidatedShareCardUrl(
 
   const normalizedId = CARD_ID_REGEX.test(cardId)
     ? cardId
-    : generateShareCardId(10);
+    : generateShareCardId(8);
   const shareHash = encodeShareCardHash({
     id: normalizedId,
     ...check.payload,
@@ -380,22 +379,24 @@ function normalizeCardKey(cardId: string | null | undefined): string {
 }
 
 function readStoredMap(): Record<string, ShowcaseSceneId[]> {
+  const result: Record<string, ShowcaseSceneId[]> = Object.create(
+    null
+  ) as Record<string, ShowcaseSceneId[]>;
   try {
     const raw = window.localStorage.getItem(COLLECTION_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) return result;
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
+      return result;
     }
-    const result: Record<string, ShowcaseSceneId[]> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (Array.isArray(v)) {
+      if (Object.hasOwn(parsed, k) && Array.isArray(v)) {
         result[k] = v.filter(isShowcaseSceneId);
       }
     }
     return result;
   } catch {
-    return {};
+    return result;
   }
 }
 
@@ -403,7 +404,8 @@ export function getCollectedScenes(
   cardId?: string | null
 ): Set<ShowcaseSceneId> {
   const key = normalizeCardKey(cardId);
-  const stored = readStoredMap()[key];
+  const map = readStoredMap();
+  const stored = Object.hasOwn(map, key) ? map[key] : undefined;
   const mem = memoryCollections.get(key);
   const combined = new Set<ShowcaseSceneId>([
     ...(stored ?? []),

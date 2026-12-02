@@ -143,5 +143,38 @@ describe("shareCardCodec (#card=v1.<base64url>), subpath assets & 7-state machin
     const rec2 = markSceneCollected("cardTest01", "rose");
     expect(rec2.newlyLit).toBe(false);
     expect(rec2.collected.size).toBe(1);
+
+    // Object.prototype property names as card IDs must never throw or leak inherited values
+    const protoRes = markSceneCollected("toString", "orbit");
+    expect(protoRes.newlyLit).toBe(true);
+    expect([...protoRes.collected]).toEqual(["orbit"]);
+
+    // Stripping /c/:slug when creating a new card from an HTTPS legacy card page
+    const fromLegacyRoute = buildValidatedShareCardUrl(
+      {
+        presetId: "douyin-rose-gold",
+        revealMode: "instant",
+        headline: "",
+        recipient: "朋友",
+        message: "圣诞快乐",
+        sender: "我",
+      },
+      "NewId123",
+      undefined,
+      {
+        protocol: "https:",
+        hostname: "example.com",
+        origin: "https://example.com",
+        pathname: "/app/c/OldSlug9",
+      }
+    );
+    expect(fromLegacyRoute.ok).toBe(true);
+    if (fromLegacyRoute.ok) {
+      expect(
+        fromLegacyRoute.shareUrl.startsWith(
+          "https://example.com/app/#card=v1."
+        )
+      ).toBe(true);
+    }
   });
 });

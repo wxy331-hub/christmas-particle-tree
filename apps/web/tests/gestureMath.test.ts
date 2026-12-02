@@ -166,11 +166,15 @@ describe("hand gesture biomechanics & ShowcaseGestureRecognizer", () => {
     expect(unlocked.inReturnCenterLock).toBe(false);
   });
 
-  it("accumulates fist-to-reform continuously across SCATTER -> SELECT transition", () => {
+  it("accumulates fist-to-reform continuously across SCATTER -> SELECT transition and ignores pinch frames for scatter", () => {
     const rec = new ShowcaseGestureRecognizer();
-    expect(rec.evaluate(makeFrame(0.18), "SCATTER", 100).intent).toBe("none");
-    expect(rec.evaluate(makeFrame(0.18), "SELECT", 350).intent).toBe("none");
-    expect(rec.evaluate(makeFrame(0.18), "SELECT", 540).intent).toBe(
+    const pinchHighOpen = { ...makeFrame(0.88), posture: "pinch" as const };
+    expect(rec.evaluate(pinchHighOpen, "TREE", 0).intent).toBe("none");
+    expect(rec.evaluate(pinchHighOpen, "TREE", 300).intent).toBe("none");
+
+    expect(rec.evaluate(makeFrame(0.18), "SCATTER", 400).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 650).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 840).intent).toBe(
       "reform-tree"
     );
   });

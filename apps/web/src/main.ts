@@ -415,14 +415,16 @@ const experienceMachine = new FiveSceneExperienceMachine({
     syncShowcaseHudUI();
     syncGestureHintBar();
   },
-  onSceneComplete: (sceneId) => {
+  onSceneComplete: (sceneId, _playbackSeq, boundCardKey) => {
     const meta = getShowcaseSceneMeta(sceneId);
     const { collected, newlyLit, completedAllFive } = markSceneCollected(
-      getActiveCardCollectionKey(),
+      boundCardKey,
       sceneId
     );
-    sceneController?.setCollectedScenes(collected);
-    syncCollectionIndicators(collected);
+    if (boundCardKey === getActiveCardCollectionKey()) {
+      sceneController?.setCollectedScenes(collected);
+      syncCollectionIndicators(collected);
+    }
     musicBox.playStarChimeIfActive();
 
     if (completedAllFive) {
@@ -510,7 +512,8 @@ function syncShowcaseHudUI(scrollTabIntoView = false): void {
   const meta = getShowcaseSceneMeta(snap.selectedSceneId);
   const collected = getCollectedScenes(getActiveCardCollectionKey());
 
-  const inShowcase = phase !== "TREE" && phase !== "REFORM";
+  const inShowcase =
+    !webglDegraded && phase !== "TREE" && phase !== "REFORM";
   stageEl.classList.toggle("is-showcase-open", inShowcase);
   stageEl.classList.toggle(
     "is-showcase-playing",
@@ -1120,7 +1123,9 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
         }
         case "expand-play": {
           const meta = getShowcaseSceneMeta(experienceMachine.getSelectedSceneId());
-          if (experienceMachine.triggerPlaySelected()) {
+          if (
+            experienceMachine.triggerPlaySelected(getActiveCardCollectionKey())
+          ) {
             announcePolite(`开始播放 ${meta.title}`);
           }
           break;
@@ -1193,6 +1198,7 @@ try {
       syncExperienceFrozenState();
       if (isLost) {
         stopAutoGrow(false);
+        experienceMachine.resetToTree();
         cameraController.stop("图形上下文已切换为静态海报，已停止摄像头");
         setStagePanelOpen(false);
         if (activeView.mode === "recipient" && activeView.card) {
@@ -1254,6 +1260,25 @@ try {
 
 // --- Foreground Experience Loop syncing 7-State Machine -> TreeEngine ---
 let lastExpTickMs: number | null = null;
+let lastSyncedRipple = 0;
+
+if (typeof ResizeObserver !== "undefined") {
+  const hudResizeObserver = new ResizeObserver(() => {
+    const h = hudBottomEl.hidden ? 0 : hudBottomEl.offsetHeight;
+    stageEl.style.setProperty("--hud-bottom-clearance", `${Math.ceil(h)}px`);
+  });
+  hudResizeObserver.observe(hudBottomEl);
+}
+
+function resetStageShowcaseToTree(): void {
+  if (experienceMachine.getPhase() !== "TREE") {
+    experienceMachine.resetToTree();
+  }
+  lastSyncedRipple = 0;
+  sceneController?.setScatterState({ scatterProgress: 0, reformRipple: 0 });
+  syncShowcaseHudUI();
+}
+
 function stepExperienceLoop(nowMs: number): void {
   requestAnimationFrame(stepExperienceLoop);
   if (webglDegraded || !sceneController) {
@@ -1271,8 +1296,10 @@ function stepExperienceLoop(nowMs: number): void {
   if (
     snap.phase !== "TREE" ||
     prevPhase !== "TREE" ||
-    snap.reformRipple > 0
+    snap.reformRipple > 0 ||
+    lastSyncedRipple > 0
   ) {
+    lastSyncedRipple = snap.reformRipple;
     const collectTargetNdc =
       snap.phase === "COLLECT"
         ? measureCollectSlotNdc(snap.selectedSceneId)
@@ -1334,7 +1361,7 @@ btnSceneNext.addEventListener("click", () => {
 btnScenePlay.addEventListener("click", () => {
   gestureRecognizer.notifyManualTransition("EXPAND");
   const meta = getShowcaseSceneMeta(experienceMachine.getSelectedSceneId());
-  if (experienceMachine.triggerPlaySelected()) {
+  if (experienceMachine.triggerPlaySelected(getActiveCardCollectionKey())) {
     syncShowcaseHudUI();
     announcePolite(`开始播放 ${meta.title}`);
   }
@@ -1510,6 +1537,7 @@ reducedMotionQuery.addEventListener("change", () => {
   if (userMotionOverride === null && sceneController) {
     if (reducedMotionQuery.matches) {
       stopAutoGrow(false);
+      sceneController.pause();
       if (activeView.mode === "recipient" && activeView.card && !activeView.cardUnsealed) {
         applyRevealProgress(1, { celebrateOnComplete: false });
         unsealActiveCard({ moveFocusToWish: false, collapseStageOnNarrow: false });
@@ -1852,10 +1880,34 @@ if (!applyHashCardOrFallback(window.location.hash)) {
 }
 
 window.addEventListener("hashchange", () => {
-  if (window.location.hash.startsWith("#card=")) {
-    isCreatorPreviewMode = false;
-    previewBannerEl.hidden = true;
-    applyHashCardOrFallback(window.location.hash);
+  isCreatorPreviewMode = false;
+  previewBannerEl.hidden = true;
+  resetStageShowcaseToTree();
+  if (!applyHashCardOrFallback(window.location.hash)) {
+    const slug = parseSlugFromLocation();
+    if (slug !== null) {
+      void loadCardRoute(slug);
+    } else {
+      underlyingView = {
+        mode: "home",
+        presetId: "douyin-rose-gold",
+        headline: "Merry Christmas",
+        card: null,
+        isStatelessCard: false,
+        viewerHasSparked: false,
+        wishCollapsed: false,
+        cardUnsealed: true,
+        revealProgress: 1,
+        errorMessage: "",
+        errorCanRetry: false,
+      };
+      activeView = underlyingView;
+      document.title = "Merry Christmas · 定制三维粒子圣诞树";
+      if (!dialogEl.open) {
+        applyViewStateToScreen(activeView);
+      }
+      syncDockPrimaryLabel();
+    }
   }
 });
 
@@ -2311,11 +2363,13 @@ function openCustomizeDialog(
   triggerElementBeforeDialog =
     triggerEl ?? (document.activeElement as HTMLElement | null);
   stopAutoGrow(false);
+  cameraController.stop("打开定制窗口，本页已停止使用摄像头");
   gestureRecognizer.resetAll();
 
   if (isCreatorPreviewMode) {
     isCreatorPreviewMode = false;
     previewBannerEl.hidden = true;
+    resetStageShowcaseToTree();
     activeView = underlyingView;
   }
 
@@ -2433,10 +2487,11 @@ formEl.addEventListener("submit", async (e) => {
     return;
   }
 
-  const candidateId = editingFromGeneratedSlug ?? generateShareCardId(10);
+  // Always mint a fresh 8-char card ID for each new card generation (matching server 8-char slug length)
+  const freshCardId = generateShareCardId(8);
   const localShare = buildValidatedShareCardUrl(
     fullCheck.payload,
-    candidateId,
+    freshCardId,
     configuredPublicOrigin
   );
 
@@ -2662,6 +2717,7 @@ btnCreateAnother.addEventListener("click", () => {
 btnPreviewRecipient.addEventListener("click", () => {
   if (!lastGeneratedResult) return;
   isCreatorPreviewMode = true;
+  resetStageShowcaseToTree();
   dialogEl.close();
 
   const previewCard = { ...lastGeneratedResult.card };
@@ -2752,7 +2808,7 @@ btnExitPreview.addEventListener("click", () => {
     syncShowcaseHudUI(true);
   },
   playSelected: () => {
-    experienceMachine.triggerPlaySelected();
+    experienceMachine.triggerPlaySelected(getActiveCardCollectionKey());
     syncShowcaseHudUI();
   },
   reformTree: () => reformTreeManually(),

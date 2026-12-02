@@ -25,7 +25,11 @@ export interface ExperienceEvents {
     nextPhase: ShowcaseStagePhase,
     prevPhase: ShowcaseStagePhase
   ) => void;
-  onSceneComplete?: (sceneId: ShowcaseSceneId, playbackSeq: number) => void;
+  onSceneComplete?: (
+    sceneId: ShowcaseSceneId,
+    playbackSeq: number,
+    boundCardKey: string
+  ) => void;
 }
 
 const SCATTER_DURATION_SEC = 0.88;
@@ -52,6 +56,7 @@ export class FiveSceneExperienceMachine {
   private collectProgress = 0;
   private playLocalSeconds = 0;
   private playbackSeq = 0;
+  private activePlayCardKey = "default-home";
   private frozen = false;
   private reducedMotion = false;
 
@@ -111,9 +116,10 @@ export class FiveSceneExperienceMachine {
   }
 
   /** Expand & play currently selected scene from SELECT */
-  public triggerPlaySelected(): boolean {
+  public triggerPlaySelected(cardKey = "default-home"): boolean {
     if (this.phase !== "SELECT") return false;
     this.playbackSeq += 1;
+    this.activePlayCardKey = cardKey;
     this.playLocalSeconds = 0;
     this.collectProgress = 0;
     if (this.reducedMotion) {
@@ -126,12 +132,27 @@ export class FiveSceneExperienceMachine {
     return true;
   }
 
+  /** Immediately resets to TREE (e.g. on WebGL context loss or switching cards) */
+  public resetToTree(): void {
+    this.playbackSeq += 1;
+    this.scatterProgress = 0;
+    this.expandProgress = 0;
+    this.collectProgress = 0;
+    this.playLocalSeconds = 0;
+    this.reformRippleElapsedSec = null;
+    this.transitionTo("TREE");
+  }
+
   /** Return from PLAY/EXPAND directly to SELECT without reforming tree */
   public returnToSelect(): boolean {
     if (this.phase !== "PLAY" && this.phase !== "EXPAND") return false;
     const meta = getShowcaseSceneMeta(this.getSelectedSceneId());
     if (this.phase === "PLAY" && this.playLocalSeconds >= meta.durationSeconds) {
-      this.events.onSceneComplete?.(this.getSelectedSceneId(), this.playbackSeq);
+      this.events.onSceneComplete?.(
+        this.getSelectedSceneId(),
+        this.playbackSeq,
+        this.activePlayCardKey
+      );
     }
     this.playbackSeq += 1; // Invalidate stale callbacks
     this.expandProgress = 0;
@@ -149,7 +170,11 @@ export class FiveSceneExperienceMachine {
     // If natural end was already reached on this exact frame, honor collection before reforming
     const meta = getShowcaseSceneMeta(this.getSelectedSceneId());
     if (this.phase === "PLAY" && this.playLocalSeconds >= meta.durationSeconds) {
-      this.events.onSceneComplete?.(this.getSelectedSceneId(), this.playbackSeq);
+      this.events.onSceneComplete?.(
+        this.getSelectedSceneId(),
+        this.playbackSeq,
+        this.activePlayCardKey
+      );
     }
 
     this.playbackSeq += 1; // Cancel any in-flight play/collect completion
@@ -218,7 +243,8 @@ export class FiveSceneExperienceMachine {
           // Immediately credit badge collection on natural completion
           this.events.onSceneComplete?.(
             this.getSelectedSceneId(),
-            this.playbackSeq
+            this.playbackSeq,
+            this.activePlayCardKey
           );
           if (this.reducedMotion) {
             this.collectProgress = 0;
