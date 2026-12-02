@@ -46,6 +46,44 @@ function makeSyntheticHand(opts: {
   return { landmarks, w, h };
 }
 
+interface FingerPose {
+  lean?: number; roll?: number; shift?: number;
+  single?: boolean; curled?: boolean; tuckedThumb?: boolean;
+}
+
+/** Synthetic 21-landmark frames in camera coordinates, sampled through the real smoothing pipeline. */
+function fingerSequence(side: "Right" | "Left") {
+  const smoothed = new HandGestureStateMachine();
+  const recognizer = new ShowcaseGestureRecognizer();
+  return (ms: number, pose: FingerPose) => {
+    const width = 640, height = 480, scale = 76;
+    const roll = pose.roll ?? 0;
+    const cameraPoint = (x: number, y: number) => ({
+      x: 0.52 + (pose.shift ?? 0) + (x * Math.cos(roll) + y * Math.sin(roll)) * scale / width,
+      y: 0.70 + (-x * Math.sin(roll) + y * Math.cos(roll)) * scale / height,
+    });
+    const points = Array.from({ length: 21 }, () => cameraPoint(0, 0));
+    for (let finger = 0; finger < 4; finger++) {
+      const knuckle = 5 + finger * 4;
+      const x = [-0.48, -0.13, 0.19, 0.49][finger]! * (side === "Right" ? 1 : -1);
+      const y = [-0.80, -0.93, -0.85, -0.73][finger]!;
+      const length = [1.01, 1.15, 1.04, 0.82][finger]!;
+      const lean = pose.single && finger !== 0 ? 0 : (pose.lean ?? 0);
+      points[knuckle] = cameraPoint(x, y);
+      for (let joint = 1; joint <= 3; joint++) {
+        const fraction = pose.curled && joint === 3 ? 0.30 : joint / 3;
+        points[knuckle + joint] = cameraPoint(
+          x - Math.sin(lean) * length * fraction,
+          y - Math.cos(lean) * length * fraction,
+        );
+      }
+    }
+    points[4] = pose.tuckedThumb ? { ...points[8]! } : cameraPoint(side === "Right" ? -1.22 : 1.22, -0.62);
+    const metrics = analyzeHandLandmarks(points, width, height, side);
+    return recognizer.evaluate(smoothed.update(metrics, ms), "SELECT", ms);
+  };
+}
+
 function makeFrame(
   openness: number,
   screenX = 0.5,
@@ -121,7 +159,7 @@ describe("hand gesture biomechanics & ShowcaseGestureRecognizer", () => {
     expect(oFrame.palmFollowProgress).toBe(1.0);
   });
 
-  it("consumes first open palm on scatter and never auto-plays until slight-close + re-open", () => {
+  it("consumes the open palm on scatter, then plays exactly once on releasing a short fist", () => {
     const rec = new ShowcaseGestureRecognizer();
 
     // Holding open palm for 5s: triggers 1 scatter in TREE, 0 plays in SELECT
@@ -135,38 +173,55 @@ describe("hand gesture biomechanics & ShowcaseGestureRecognizer", () => {
       expect(res.playArmed).toBe(false);
     }
 
-    // Slight finger close [0.36..0.64] steady 180ms arms playback, then re-open >=0.76 for 220ms plays!
-    expect(rec.evaluate(makeFrame(0.50), "SELECT", 5100).playArmed).toBe(false);
-    expect(rec.evaluate(makeFrame(0.50), "SELECT", 5300).playArmed).toBe(true);
-    expect(rec.evaluate(makeFrame(0.86), "SELECT", 5360).intent).toBe("none");
-    expect(rec.evaluate(makeFrame(0.86), "SELECT", 5600).intent).toBe(
-      "expand-play"
-    );
+    expect(rec.evaluate(makeFrame(0.22, 0.77), "SELECT", 5100).playArmed).toBe(false);
+    expect(rec.evaluate(makeFrame(0.32, 0.77), "SELECT", 5250).playArmed).toBe(true);
+    expect(rec.evaluate(makeFrame(0.42, 0.77), "SELECT", 5300).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.8, 0.77), "SELECT", 5350).intent).toBe("expand-play");
+    expect(rec.evaluate(makeFrame(0.90, 0.77), "SELECT", 5400).intent).toBe("none");
   });
 
-  it("switches exactly 1 item on outward wave and blocks reverse bounce via return-to-center lock", () => {
-    const rec = new ShowcaseGestureRecognizer();
+  for (const side of ["Right", "Left"] as const) {
+    it.each([1, -1])("recognizes a mirrored four-finger wave (%i) with the " + side + " hand", dir => {
+      const read = fingerSequence(side);
+      for (const t of [0, 50, 100, 150]) read(t, {});
+      read(200, { lean: dir * 0.28 });
+      expect(read(250, { lean: dir * 0.50 }).intent).toBe("none");
+      const wave = read(300, { lean: dir * 0.58 });
+      expect(wave.intent).toBe(dir > 0 ? "wave-next" : "wave-prev");
+      expect(wave.awaitingUprightFingers).toBe(true);
+      // Crossing directly to the opposite direction cannot bounce-select.
+      for (const t of [350, 400, 450]) expect(read(t, { lean: -dir * 0.58 }).intent).toBe("none");
+      for (const t of [500, 550, 600]) expect(read(t, {}).intent).toBe("none");
+      read(650, { lean: -dir * 0.52 });
+      expect(read(700, { lean: -dir * 0.58 }).intent).toBe(dir < 0 ? "wave-next" : "wave-prev");
+    });
+  }
 
-    // Steady in center [0.50], then wave left to 0.24 within 260ms -> wave-next ONCE
-    rec.evaluate(makeFrame(0.85, 0.50), "SELECT", 1000);
-    rec.evaluate(makeFrame(0.85, 0.42), "SELECT", 1120);
-    const waveRes = rec.evaluate(makeFrame(0.85, 0.26), "SELECT", 1260);
-    expect(waveRes.intent).toBe("wave-next");
-    expect(waveRes.inReturnCenterLock).toBe(true);
-
-    // Bringing hand back right to center (0.26 -> 0.52) must NOT trigger wave-prev or play!
-    expect(rec.evaluate(makeFrame(0.85, 0.38), "SELECT", 1420).intent).toBe(
-      "none"
-    );
-    expect(rec.evaluate(makeFrame(0.85, 0.51), "SELECT", 1680).intent).toBe(
-      "none"
-    );
-    // Steady in center for >=160ms after >=400ms unlocks return-to-center lock
-    const unlocked = rec.evaluate(makeFrame(0.85, 0.51), "SELECT", 1860);
-    expect(unlocked.inReturnCenterLock).toBe(false);
+  it("recognizes a wrist pivot and gives the same direction when the thumb is tucked", () => {
+    const read = fingerSequence("Right");
+    for (const t of [0, 50, 100, 150]) read(t, {});
+    const intents = [0.20, 0.38, 0.56, 0.64].map((roll, i) =>
+      read(200 + 50 * i, { roll, tuckedThumb: true }).intent);
+    expect(intents.filter(i => i !== "none")).toEqual(["wave-next"]);
   });
 
-  it("accumulates fist-to-reform continuously across SCATTER -> SELECT transition and ignores pinch frames for scatter", () => {
+  it.each(["translate", "one finger", "static tilt", "curl", "thumb only"])(
+    "ignores %s when selecting scenes", action => {
+      const read = fingerSequence("Left");
+      for (let frame = 0; frame < 20; frame++) {
+        const u = Math.min(1, Math.max(0, (frame - 3) / 5));
+        const sample = {
+          shift: action === "translate" ? -0.24 * u : 0,
+          lean: action === "static tilt" ? 0.62 : ["one finger", "curl"].includes(action) ? 0.64 * u : 0,
+          single: action === "one finger", curled: action === "curl" && u > 0,
+          tuckedThumb: action === "thumb only" && u > 0,
+        };
+        expect(read(frame * 50, sample).intent).toBe("none");
+      }
+    }
+  );
+
+  it("ignores pinch and carries a long hold across SCATTER to SELECT", () => {
     const rec = new ShowcaseGestureRecognizer();
     const pinchHighOpen = { ...makeFrame(0.88), posture: "pinch" as const };
     expect(rec.evaluate(pinchHighOpen, "TREE", 0).intent).toBe("none");
@@ -174,8 +229,98 @@ describe("hand gesture biomechanics & ShowcaseGestureRecognizer", () => {
 
     expect(rec.evaluate(makeFrame(0.18), "SCATTER", 400).intent).toBe("none");
     expect(rec.evaluate(makeFrame(0.18), "SELECT", 650).intent).toBe("none");
-    expect(rec.evaluate(makeFrame(0.18), "SELECT", 840).intent).toBe(
-      "reform-tree"
-    );
+    for (let t = 700; t <= 1900; t += 100) {
+      expect(rec.evaluate(makeFrame(0.18), "SELECT", t).intent).toBe("none");
+    }
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 1901).intent).toBe("reform-tree");
+    expect(rec.evaluate(makeFrame(0.18), "SELECT", 2000).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.9), "SELECT", 2050).intent).toBe("none");
+  });
+
+  it.each(["SELECT", "PLAY"] as const)("returns directly from %s only after more than 1500 ms", phase => {
+    const rec = new ShowcaseGestureRecognizer();
+    for (let t = 0; t <= 1500; t += 100) {
+      expect(rec.evaluate(makeFrame(0.18), phase, t).intent).toBe("none");
+    }
+    expect(rec.evaluate(makeFrame(0.19), phase, 1501).intent).toBe("reform-tree");
+    expect(rec.evaluate(makeFrame(0.8), phase, 1600).intent).toBe("none");
+  });
+
+  it("filters brief closures and does not play a fist held in the preceding scene", () => {
+    const rec = new ShowcaseGestureRecognizer();
+    rec.evaluate(makeFrame(0.2), "SELECT", 100);
+    expect(rec.evaluate(makeFrame(0.6), "SELECT", 150).intent).toBe("none");
+    rec.evaluate(makeFrame(0.2), "PLAY", 300);
+    rec.evaluate(makeFrame(0.2), "COLLECT", 420);
+    expect(rec.evaluate(makeFrame(0.2), "SELECT", 520).playArmed).toBe(false);
+    expect(rec.evaluate(makeFrame(0.6), "SELECT", 570).intent).toBe("none");
+  });
+
+  it.each(["no hand", "gap", "switched hand", "manual", "pinch", "reset", "selection"])(
+    "cancels a pending short fist on %s", reason => {
+      const rec = new ShowcaseGestureRecognizer();
+      rec.evaluate(makeFrame(0.19), "SELECT", 0);
+      expect(rec.evaluate(makeFrame(0.19), "SELECT", 150).playArmed).toBe(true);
+      if (reason === "no hand") rec.evaluate({ ...makeFrame(0), hasHand: false }, "SELECT", 170);
+      if (reason === "pinch") rec.evaluate({ ...makeFrame(0.19), posture: "pinch" }, "SELECT", 170);
+      if (reason === "manual") rec.notifyManualTransition("SELECT");
+      if (reason === "reset") rec.resetAll();
+      const hand = reason === "switched hand" ? "Left" : "Right";
+      const index = reason === "selection" ? 1 : 0;
+      const t = reason === "gap" ? 1900 : 220;
+      expect(rec.evaluate(makeFrame(0.8, 0.5, 0.5, hand), "SELECT", t, index).intent).toBe("none");
+      expect(rec.evaluate(makeFrame(0.8, 0.5, 0.5, hand), "SELECT", t + 50, index).intent).toBe("none");
+      rec.evaluate(makeFrame(0.22), "SELECT", t + 100, index);
+      rec.evaluate(makeFrame(0.22), "SELECT", t + 230, index);
+      expect(rec.evaluate(makeFrame(0.6), "SELECT", t + 280, index).intent).toBe("none");
+      expect(rec.evaluate(makeFrame(0.6), "SELECT", t + 330, index).intent).toBe("expand-play");
+    }
+  );
+
+  it("ignores one spurious open frame and measures duration at the start of a real release", () => {
+    const rec = new ShowcaseGestureRecognizer();
+    for (let t = 0; t <= 1400; t += 100) {
+      expect(rec.evaluate(makeFrame(t === 700 ? 0.49 : 0.20), "SELECT", t).intent).toBe("none");
+    }
+    expect(rec.evaluate(makeFrame(0.49), "SELECT", 1500).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.65), "SELECT", 1550).intent).toBe("expand-play");
+  });
+
+  it.each([false, true])("consumes the release of a long hold after returning to TREE (tracking loss: %s)", trackingLoss => {
+    const rec = new ShowcaseGestureRecognizer();
+    for (let t = 0; t <= 1500; t += 100) rec.evaluate(makeFrame(0.20), "PLAY", t);
+    expect(rec.evaluate(makeFrame(0.20), "PLAY", 1550).intent).toBe("reform-tree");
+    rec.evaluate(makeFrame(0.20), "REFORM", 1650);
+    rec.notifyReturnedToTree();
+    expect(rec.evaluate(makeFrame(0.20), "TREE", 1800).intent).toBe("none");
+    if (trackingLoss) rec.evaluate({ ...makeFrame(0), hasHand: false }, "TREE", 1900);
+    for (let t = 1950; t <= 2750; t += 100) {
+      expect(rec.evaluate(makeFrame(0.90), "TREE", t).intent).toBe("none");
+    }
+    expect(rec.evaluate(makeFrame(0.20), "TREE", 2850).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.90), "TREE", 2950).intent).toBe("none");
+    expect(rec.evaluate(makeFrame(0.90), "TREE", 3150).intent).toBe("scatter");
+  });
+
+  it.each([[119, "none"], [120, "expand-play"]] as const)(
+    "classifies a low-frame-rate short fist released at %i ms", (duration, intent) => {
+      const rec = new ShowcaseGestureRecognizer();
+      rec.evaluate(makeFrame(0.18), "SELECT", 0);
+      rec.evaluate(makeFrame(0.18), "SELECT", 90);
+      expect(rec.evaluate(makeFrame(0.60), "SELECT", duration).intent).toBe("none");
+      expect(rec.evaluate(makeFrame(0.80), "SELECT", duration + 90).intent).toBe(intent);
+    }
+  );
+
+  it("recognizes a close/release cycle from synthetic landmarks sampled at 10 Hz", () => {
+    const rec = new ShowcaseGestureRecognizer();
+    const sm = new HandGestureStateMachine();
+    const sequence = [1.9, 1.9, 1.9, 0.92, 0.92, 0.92, 0.92, 0.92, 0.92, 1.9, 1.9, 1.9];
+    const intents = sequence.map((tipDistanceFactor, i) => {
+      const { landmarks, w, h } = makeSyntheticHand({ tipDistanceFactor });
+      const hand = sm.update(analyzeHandLandmarks(landmarks, w, h), i * 100);
+      return rec.evaluate(hand, "SELECT", i * 100).intent;
+    });
+    expect(intents.filter(intent => intent !== "none")).toEqual(["expand-play"]);
   });
 });

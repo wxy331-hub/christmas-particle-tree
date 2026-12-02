@@ -13,6 +13,8 @@ export type HandPostureLabel =
 
 export interface RawHandMetrics {
   valid: boolean;
+  /** Mirrored lateral direction of each extended finger, from index to pinky. */
+  fingerDirections?: readonly number[];
   palmScalePx: number;
   openness: number;
   pinchRatio: number;
@@ -30,6 +32,7 @@ export interface RawHandMetrics {
 
 export interface SmoothedGestureFrame {
   hasHand: boolean;
+  fingerDirections?: readonly number[];
   posture: HandPostureLabel;
   openness: number;
   screenX: number;
@@ -59,6 +62,25 @@ function distPx(
 
 function clamp(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, v));
+}
+
+// Each chord is local to its own knuckle but measured in screen axes, so
+// translating the palm cancels while a natural sideways pivot at the wrist remains.
+function measureFingerDirections(
+  landmarks: readonly Landmark2D[], width: number, height: number, palmScale: number
+): number[] | undefined {
+  const directions: number[] = [];
+  for (const mcp of [5, 9, 13, 17]) {
+    const knuckle = landmarks[mcp]!, tip = landmarks[mcp + 3]!;
+    const length = distPx(knuckle, tip, width, height);
+    const bones = distPx(knuckle, landmarks[mcp + 1]!, width, height)
+      + distPx(landmarks[mcp + 1]!, landmarks[mcp + 2]!, width, height)
+      + distPx(landmarks[mcp + 2]!, tip, width, height);
+    if (length < 0.40 * palmScale || length < 0.76 * bones ||
+        (knuckle.y - tip.y) * height < 0.18 * palmScale) return undefined;
+    directions.push((knuckle.x - tip.x) * width / length);
+  }
+  return directions;
 }
 
 /**
@@ -158,6 +180,7 @@ export function analyzeHandLandmarks(
 
   return {
     valid: true,
+    fingerDirections: measureFingerDirections(landmarks, frameWidth, frameHeight, palmScalePx),
     palmScalePx,
     openness,
     pinchRatio,
@@ -274,6 +297,7 @@ export class HandGestureStateMachine {
 
     return {
       hasHand: true,
+      fingerDirections: raw.fingerDirections,
       posture,
       openness: g,
       screenX,
@@ -318,299 +342,228 @@ export type DiscreteStageGestureIntent =
 export interface StageGestureEvaluation {
   intent: DiscreteStageGestureIntent;
   playArmed: boolean;
-  inReturnCenterLock: boolean;
+  awaitingUprightFingers: boolean;
 }
 
-interface TrajectorySample {
-  x: number;
-  y: number;
-  ms: number;
-}
+const FIST_CLOSED = 0.28;
+const FIST_RELEASED = 0.40;
+const SHORT_FIST_MS = 120;
+const RELEASE_CONFIRM_MS = 40;
+const RETURN_HOLD_MS = 1500;
+const TRACKING_GAP_MS = 400;
 
-/**
- * Discrete gesture recognizer for the 7-state Five-Scene Showcase:
- * 1. First open palm (>= 0.76 for 200ms) in TREE -> "scatter" (consumed immediately; returning to TREE requires < 0.62 release first).
- * 2. Wave left/right from center [0.33, 0.67] (>= 0.17 screen width in 140..480ms, |dx| >= 1.5*|dy|) -> "wave-next" / "wave-prev" + return-to-center lock.
- * 3. Slight close [0.36, 0.64] steady 180ms in center -> arms play; re-opening >= 0.76 steady 220ms -> "expand-play" (cancelled on any lateral wave).
- * 4. Fist <= 0.28 held 420ms -> "reform-tree" (highest priority, continuous across SCATTER->SELECT and EXPAND->PLAY).
- */
+/** Open palm scatters the tree, a wave selects, and the duration of one fist chooses play or return. */
 export class ShowcaseGestureRecognizer {
-  private activeHandedness: string | undefined = undefined;
+  private activeHandedness?: string;
+  private lastFrameMs: number | null = null;
+  private lastFrameClosed = false;
   private treeOpenStartMs: number | null = null;
   private requireTreeOpenRelease = false;
-
-  private fistStartMs: number | null = null;
   private requireFistRelease = false;
+  private afterLongReturn: "await-release" | "await-new-close" | null = null;
+  private fist: {
+    startMs: number;
+    releaseStartMs: number | null;
+    playIndex: number | null;
+    armed: boolean;
+  } | null = null;
 
-  private armRelaxStartMs: number | null = null;
-  private playArmed = false;
-  private playReopenStartMs: number | null = null;
+  private neutralFingers: readonly number[] | null = null;
+  private neutralStartMs: number | null = null;
+  private lastNeutralMs = -Infinity;
+  private awaitingUprightFingers = false;
+  private waveCandidate: { direction: number; startMs: number } | null = null;
 
-  private centerSteadyStartMs: number | null = null;
-  private returnToCenterLock = false;
-  private lastWaveFiredMs = -Infinity;
-  private history: TrajectorySample[] = [];
-
-  public resetAll(): void {
-    this.activeHandedness = undefined;
-    this.treeOpenStartMs = null;
-    this.fistStartMs = null;
-    this.armRelaxStartMs = null;
-    this.playArmed = false;
-    this.playReopenStartMs = null;
-    this.centerSteadyStartMs = null;
-    this.returnToCenterLock = false;
-    this.history = [];
+  private result(intent: DiscreteStageGestureIntent = "none"): StageGestureEvaluation {
+    return { intent, playArmed: this.fist?.armed ?? false, awaitingUprightFingers: this.awaitingUprightFingers };
   }
 
-  /**
-   * Called when user clicks a UI button to change stage phase, preventing a
-   * pre-held hand posture from immediately firing an unintended reverse action.
-   */
-  public notifyManualTransition(targetPhase: ShowcaseStagePhase): void {
+  private clearFingerWave(): void {
+    this.neutralFingers = null;
+    this.neutralStartMs = null;
+    this.lastNeutralMs = -Infinity;
+    this.awaitingUprightFingers = false;
+    this.waveCandidate = null;
+  }
+
+  private evaluateFingerWave(fingers: readonly number[] | undefined, nowMs: number): StageGestureEvaluation {
+    if (!fingers) {
+      this.clearFingerWave();
+      return this.result();
+    }
+
+    const mean = fingers.reduce((sum, x) => sum + x, 0) / fingers.length;
+    const upright = Math.abs(mean) <= 0.22 && fingers.every(x => Math.abs(x) <= 0.60);
+    if (upright) {
+      this.waveCandidate = null;
+      this.neutralStartMs ??= nowMs;
+      if (nowMs - this.neutralStartMs >= 100) {
+        this.neutralFingers ??= fingers;
+        this.lastNeutralMs = nowMs;
+        this.awaitingUprightFingers = false;
+      }
+      return this.result();
+    }
+
+    this.neutralStartMs = null;
+    if (nowMs - this.lastNeutralMs > 700) this.neutralFingers = null;
+    const baseline = this.neutralFingers;
+    if (!baseline || this.awaitingUprightFingers) return this.result();
+
+    const direction = Math.sign(mean);
+    const allMoved = Math.abs(mean) >= 0.35 &&
+      fingers.every((x, i) => (x - baseline[i]!) * direction >= 0.26);
+    if (!allMoved) {
+      this.waveCandidate = null;
+    } else if (this.waveCandidate?.direction !== direction) {
+      this.waveCandidate = { direction, startMs: nowMs };
+    } else if (nowMs - this.waveCandidate.startMs >= 40) {
+      this.clearFingerWave();
+      this.awaitingUprightFingers = true;
+      return this.result(direction > 0 ? "wave-next" : "wave-prev");
+    }
+    return this.result();
+  }
+
+  private clearTracking(): void {
+    this.activeHandedness = undefined;
+    this.lastFrameMs = null;
+    this.lastFrameClosed = false;
     this.treeOpenStartMs = null;
-    this.fistStartMs = null;
-    this.armRelaxStartMs = null;
-    this.playArmed = false;
-    this.playReopenStartMs = null;
-    this.centerSteadyStartMs = null;
-    this.returnToCenterLock = false;
-    this.history = [];
+    this.fist = null;
+    this.clearFingerWave();
+  }
+
+  public resetAll(): void {
+    this.clearTracking();
+    this.requireTreeOpenRelease = false;
+    this.requireFistRelease = false;
+    this.afterLongReturn = null;
+  }
+
+  /** A hand already closed when a button is pressed must be released before a new press. */
+  public notifyManualTransition(targetPhase: ShowcaseStagePhase): void {
+    this.requireFistRelease ||= this.lastFrameClosed;
+    this.clearTracking();
     this.requireTreeOpenRelease = targetPhase === "TREE";
-    this.requireFistRelease = targetPhase !== "TREE";
+    if (targetPhase !== "TREE" && targetPhase !== "REFORM") this.afterLongReturn = null;
   }
 
   public notifyEnteredSelectFromScatter(): void {
-    this.armRelaxStartMs = null;
-    this.playArmed = false;
-    this.playReopenStartMs = null;
-    this.history = [];
+    this.clearFingerWave();
   }
 
   public notifyReturnedToTree(): void {
-    this.requireTreeOpenRelease = true;
-    this.treeOpenStartMs = null;
-    this.playArmed = false;
-    this.armRelaxStartMs = null;
-    this.playReopenStartMs = null;
-    this.returnToCenterLock = false;
-    this.history = [];
+    this.notifyManualTransition("TREE");
   }
 
   public evaluate(
     frame: SmoothedGestureFrame,
     phase: ShowcaseStagePhase,
-    nowMs: number
+    nowMs: number,
+    selectionIndex = 0,
   ): StageGestureEvaluation {
-    if (!frame.hasHand) {
-      this.resetAll();
-      return {
-        intent: "none",
-        playArmed: false,
-        inReturnCenterLock: false,
-      };
+    const switchedHand = frame.handedness && this.activeHandedness &&
+      frame.handedness !== this.activeHandedness;
+    const stale = this.lastFrameMs !== null && nowMs - this.lastFrameMs > TRACKING_GAP_MS;
+    if (!frame.hasHand || switchedHand || stale) {
+      this.requireFistRelease ||= this.lastFrameClosed;
+      this.clearTracking();
+      if (!frame.hasHand) return this.result();
     }
-
-    if (
-      frame.handedness &&
-      this.activeHandedness &&
-      frame.handedness !== this.activeHandedness
-    ) {
-      this.resetAll();
-    }
-    this.activeHandedness = frame.handedness;
-
+    this.activeHandedness = frame.handedness ?? this.activeHandedness;
+    this.lastFrameMs = nowMs;
     const g = frame.openness;
+    this.lastFrameClosed = g <= FIST_CLOSED || (this.fist !== null && g < FIST_RELEASED);
 
-    // Release locks once posture exits threshold band
-    if (this.requireTreeOpenRelease && g < 0.62) {
-      this.requireTreeOpenRelease = false;
-    }
-    if (this.requireFistRelease && g > 0.40) {
-      this.requireFistRelease = false;
-    }
+    if (this.requireTreeOpenRelease && g < 0.62) this.requireTreeOpenRelease = false;
+    if (g >= FIST_RELEASED) this.requireFistRelease = false;
 
-    // 1. Highest-priority Fist-to-Reform across all non-TREE phases (except REFORM itself)
-    if (phase !== "TREE" && phase !== "REFORM") {
-      if (!this.requireFistRelease && g <= 0.28) {
-        if (this.fistStartMs === null) {
-          this.fistStartMs = nowMs;
-        } else if (nowMs - this.fistStartMs >= 420) {
-          this.fistStartMs = null;
-          this.requireFistRelease = true;
-          this.requireTreeOpenRelease = true;
-          this.playArmed = false;
-          return {
-            intent: "reform-tree",
-            playArmed: false,
-            inReturnCenterLock: false,
-          };
-        }
-      } else if (g > 0.34) {
-        this.fistStartMs = null;
+    // Opening the hand that just returned to the tree finishes that gesture.
+    // Only a subsequent close can start a fresh open-palm entry.
+    if (this.afterLongReturn && (phase === "TREE" || phase === "REFORM")) {
+      if (this.afterLongReturn === "await-release" && g >= FIST_RELEASED) {
+        this.afterLongReturn = "await-new-close";
+      } else if (this.afterLongReturn === "await-new-close" && phase === "TREE" && g <= FIST_CLOSED) {
+        this.afterLongReturn = null;
       }
-    } else {
-      this.fistStartMs = null;
+      return this.result();
     }
 
-    // Guard against thumb-index star pinch counting toward open-palm scatter or play
     if (frame.posture === "pinch") {
+      this.requireFistRelease ||= this.fist !== null;
+      this.fist = null;
       this.treeOpenStartMs = null;
-      this.playReopenStartMs = null;
-      return {
-        intent: "none",
-        playArmed: this.playArmed,
-        inReturnCenterLock: this.returnToCenterLock,
-      };
+      if (phase === "SELECT" && !this.requireFistRelease) {
+        return this.evaluateFingerWave(frame.fingerDirections, nowMs);
+      }
+      this.clearFingerWave();
+      return this.result();
     }
 
-    // 2. TREE phase: open palm >= 0.76 for 200ms -> "scatter"
     if (phase === "TREE") {
+      this.fist = null;
       if (!this.requireTreeOpenRelease && g >= 0.76) {
-        if (this.treeOpenStartMs === null) {
-          this.treeOpenStartMs = nowMs;
-        } else if (nowMs - this.treeOpenStartMs >= 200) {
+        this.treeOpenStartMs ??= nowMs;
+        if (nowMs - this.treeOpenStartMs >= 200) {
           this.treeOpenStartMs = null;
           this.requireTreeOpenRelease = true;
-          this.playArmed = false;
-          this.armRelaxStartMs = null;
-          return {
-            intent: "scatter",
-            playArmed: false,
-            inReturnCenterLock: false,
-          };
+          return this.result("scatter");
         }
       } else {
         this.treeOpenStartMs = null;
       }
-      return {
-        intent: "none",
-        playArmed: false,
-        inReturnCenterLock: false,
-      };
+      return this.result();
     }
 
-    // 3. SELECT phase: lateral wave selection + center arm-and-reopen playback
-    if (phase === "SELECT") {
-      this.history.push({ x: frame.screenX, y: frame.screenY, ms: nowMs });
-      const cutoff = nowMs - 520;
-      while (this.history.length > 0 && this.history[0]!.ms < cutoff) {
-        this.history.shift();
-      }
-
-      const inCenter = frame.screenX >= 0.33 && frame.screenX <= 0.67;
-      const recent =
-        this.history.length >= 2
-          ? this.history[this.history.length - 2]!
-          : null;
-      const dtRecentSec = recent ? Math.max(0.016, (nowMs - recent.ms) / 1000) : 0.05;
-      const instSpeedX = recent
-        ? Math.abs(frame.screenX - recent.x) / dtRecentSec
-        : 0;
-
-      // Unlock return-to-center lock once >= 400ms elapsed AND steady in center for 160ms
-      if (this.returnToCenterLock) {
-        if (nowMs - this.lastWaveFiredMs >= 400 && inCenter && instSpeedX < 0.65) {
-          if (this.centerSteadyStartMs === null) {
-            this.centerSteadyStartMs = nowMs;
-          } else if (nowMs - this.centerSteadyStartMs >= 160) {
-            this.returnToCenterLock = false;
-            this.centerSteadyStartMs = null;
-            this.history = [{ x: frame.screenX, y: frame.screenY, ms: nowMs }];
-          }
-        } else {
-          this.centerSteadyStartMs = null;
-        }
-
-        this.playArmed = false;
-        this.armRelaxStartMs = null;
-        this.playReopenStartMs = null;
-        return {
-          intent: "none",
-          playArmed: false,
-          inReturnCenterLock: this.returnToCenterLock,
-        };
-      }
-
-      // Check outward wave from a center-zone anchor within 140..480ms
-      for (let i = 0; i < this.history.length - 1; i++) {
-        const anchor = this.history[i]!;
-        const elapsed = nowMs - anchor.ms;
-        if (elapsed < 140 || elapsed > 480) continue;
-        if (anchor.x < 0.33 || anchor.x > 0.67) continue;
-
-        const dx = frame.screenX - anchor.x;
-        const dy = frame.screenY - anchor.y;
-        if (Math.abs(dx) >= 0.17 && Math.abs(dx) >= Math.abs(dy) * 1.5) {
-          this.returnToCenterLock = true;
-          this.lastWaveFiredMs = nowMs;
-          this.centerSteadyStartMs = null;
-          this.playArmed = false;
-          this.armRelaxStartMs = null;
-          this.playReopenStartMs = null;
-          this.history = [];
-          return {
-            intent: dx < 0 ? "wave-next" : "wave-prev",
-            playArmed: false,
-            inReturnCenterLock: true,
-          };
-        }
-      }
-
-      // Revoke play arming if lateral movement starts
-      if (instSpeedX > 0.48 || frame.screenX < 0.25 || frame.screenX > 0.75) {
-        this.playArmed = false;
-        this.armRelaxStartMs = null;
-        this.playReopenStartMs = null;
-      } else if (!this.playArmed) {
-        // Arm when fingers relax into [0.36, 0.64] inside center zone for 180ms
-        if (inCenter && g >= 0.36 && g <= 0.64) {
-          if (this.armRelaxStartMs === null) {
-            this.armRelaxStartMs = nowMs;
-          } else if (nowMs - this.armRelaxStartMs >= 180) {
-            this.playArmed = true;
-            this.armRelaxStartMs = null;
-            this.playReopenStartMs = null;
-          }
-        } else {
-          this.armRelaxStartMs = null;
-        }
-      } else {
-        // Already armed: re-opening >= 0.76 steady for 220ms launches playback!
-        if (g >= 0.76 && instSpeedX < 0.38) {
-          if (this.playReopenStartMs === null) {
-            this.playReopenStartMs = nowMs;
-          } else if (nowMs - this.playReopenStartMs >= 220) {
-            this.playArmed = false;
-            this.playReopenStartMs = null;
-            this.armRelaxStartMs = null;
-            return {
-              intent: "expand-play",
-              playArmed: false,
-              inReturnCenterLock: false,
-            };
-          }
-        } else if (g < 0.30) {
-          // Dropping into fist cancels play arming
-          this.playArmed = false;
-          this.playReopenStartMs = null;
-        } else {
-          this.playReopenStartMs = null;
-        }
-      }
-
-      return {
-        intent: "none",
-        playArmed: this.playArmed,
-        inReturnCenterLock: false,
-      };
+    if (phase === "REFORM") {
+      this.fist = null;
+      return this.result();
     }
 
-    return {
-      intent: "none",
-      playArmed: false,
-      inReturnCenterLock: false,
-    };
+    // Measure from the first closed sample. Release hysteresis absorbs small
+    // openness fluctuations. A confirmed short press only acts on release, so
+    // continuing to hold never starts a scene on the way to returning home.
+    if (this.fist === null && !this.requireFistRelease && g <= FIST_CLOSED) {
+      this.fist = {
+        startMs: nowMs, releaseStartMs: null,
+        playIndex: phase === "SELECT" ? selectionIndex : null, armed: false,
+      };
+      this.clearFingerWave();
+    }
+    if (this.fist) {
+      if (phase !== "SELECT" || this.fist.playIndex !== selectionIndex) {
+        this.fist.playIndex = null;
+        this.fist.armed = false;
+      }
+      // A single noisy open frame cannot play a held fist. Classify duration
+      // at the first release frame, so release confirmation adds no hold time.
+      if (g >= FIST_RELEASED) this.fist.releaseStartMs ??= nowMs;
+      else this.fist.releaseStartMs = null;
+      const elapsed = (this.fist.releaseStartMs ?? nowMs) - this.fist.startMs;
+      if (elapsed > RETURN_HOLD_MS) {
+        this.fist = null;
+        this.requireFistRelease = g < FIST_RELEASED;
+        this.requireTreeOpenRelease = true;
+        this.afterLongReturn = g < FIST_RELEASED ? "await-release" : "await-new-close";
+        return this.result("reform-tree");
+      }
+      if (this.fist.releaseStartMs !== null) {
+        if (nowMs - this.fist.releaseStartMs < RELEASE_CONFIRM_MS) return this.result();
+        const play = this.fist.playIndex !== null && elapsed >= SHORT_FIST_MS;
+        this.fist = null;
+        return this.result(play ? "expand-play" : "none");
+      }
+      this.fist.armed = this.fist.playIndex !== null && elapsed >= SHORT_FIST_MS;
+      return this.result();
+    }
+
+    if (phase === "SELECT" && !this.requireFistRelease) {
+      return this.evaluateFingerWave(frame.fingerDirections, nowMs);
+    }
+    this.clearFingerWave();
+
+    return this.result();
   }
 }
 

@@ -400,7 +400,7 @@ function getActiveCardCollectionKey(): string {
 // --- Five-Scene Gallery Slots & Experience State Machine ---
 const gallerySlotButtons = new Map<ShowcaseSceneId, HTMLButtonElement>();
 let currentGestureArmed = false;
-let currentGestureReturnLock = false;
+let awaitingUprightFingers = false;
 let lastGestureHintText = "";
 let showcaseDirty = false;
 let routeNavSeq = 0;
@@ -627,15 +627,15 @@ function syncGestureHintBar(): void {
   if (phase === "TREE") {
     text = "张开手掌，进入五境";
   } else if (phase === "SELECT") {
-    if (currentGestureReturnLock) {
-      text = "手移回中央，稍停一下";
-    } else if (currentGestureArmed) {
-      text = "张开手掌播放";
+    if (currentGestureArmed) {
+      text = "松开播放 · 继续握满 1.5 秒回树";
+    } else if (awaitingUprightFingers) {
+      text = "四指摆回正中，可再次选片";
     } else {
-      text = "挥手选作品 · 微收再张掌播放";
+      text = "四指左摆上一幕，右摆下一幕 · 短握后松开播放 · 长握 1.5 秒回树";
     }
   } else if (phase === "PLAY") {
-    text = "播完点亮图鉴 · 握拳可回树";
+    text = "播完点亮图鉴 · 长握 1.5 秒回树";
   }
 
   if (!text) {
@@ -657,6 +657,11 @@ function syncExperienceFrozenState(): void {
     isShareSheetOpen ||
     webglDegraded ||
     userMotionOverride === false;
+  if (shouldFreeze && !experienceMachine.isFrozen()) {
+    gestureRecognizer.notifyManualTransition(experienceMachine.getPhase());
+    currentGestureArmed = false;
+    awaitingUprightFingers = false;
+  }
   experienceMachine.setFrozen(shouldFreeze);
 }
 
@@ -1017,7 +1022,7 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
     } else {
       gestureRecognizer.resetAll();
       currentGestureArmed = false;
-      currentGestureReturnLock = false;
+      awaitingUprightFingers = false;
       btnPanelCamera.textContent =
         status === "error"
           ? errorReason === "model-failed"
@@ -1054,11 +1059,11 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
     if (!frame.hasHand) {
       gestureRecognizer.evaluate(frame, experienceMachine.getPhase(), nowMs);
       currentGestureArmed = false;
-      currentGestureReturnLock = false;
+      awaitingUprightFingers = false;
       mirrorPostureBadgeEl.textContent = "等待手入镜";
       if (noHandOver3Sec) {
         cameraStatusTextEl.textContent =
-          "请将单手放进画面，张掌进入五境、挥手选作品、握拳回树。";
+          "竖掌进入五境，掌根保持原位，四指左右摆动选片。短握后松开播放，持续握拳超过 1.5 秒回树。";
       }
       sceneController?.setGestureInput({ active: false });
       syncShowcaseHudUI();
@@ -1068,6 +1073,7 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
 
     // If summon card is still sealed (< 100%), let open hand grow tree to 100% first!
     if (
+      experienceMachine.getPhase() === "TREE" &&
       activeView.revealProgress < 0.995 &&
       progressOwner === "gesture" &&
       shouldPlayAnimation()
@@ -1099,15 +1105,16 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
       const evalRes = gestureRecognizer.evaluate(
         frame,
         experienceMachine.getPhase(),
-        nowMs
+        nowMs,
+        experienceMachine.getSelectedIndex()
       );
       currentGestureArmed = evalRes.playArmed;
-      currentGestureReturnLock = evalRes.inReturnCenterLock;
+      awaitingUprightFingers = evalRes.awaitingUprightFingers;
 
       switch (evalRes.intent) {
         case "scatter":
           if (experienceMachine.triggerScatter()) {
-            announcePolite("天女散花已展开，可左右挥手选择五境作品");
+            announcePolite("五境已展开，四指向左摆选上一幕，向右摆选下一幕");
           }
           break;
         case "wave-next": {
@@ -1148,10 +1155,10 @@ const cameraController = new HandCameraController(mirrorCanvasEl, {
     }
 
     const phase = experienceMachine.getPhase();
-    if (frame.posture === "fist") {
-      mirrorPostureBadgeEl.textContent = "握拳 · 收拢回树";
-    } else if (phase === "SELECT" && currentGestureArmed) {
-      mirrorPostureBadgeEl.textContent = "微收就绪 · 再张掌播放";
+    if (phase === "SELECT" && currentGestureArmed) {
+      mirrorPostureBadgeEl.textContent = "松开播放 · 长握回树";
+    } else if (frame.posture === "fist") {
+      mirrorPostureBadgeEl.textContent = phase === "TREE" ? "握拳" : "长握 1.5 秒回树";
     } else if (frame.posture === "open") {
       mirrorPostureBadgeEl.textContent =
         phase === "TREE" ? "张掌 · 天女散花" : "手掌张开";
