@@ -1,6 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { isIP } from "node:net";
-import { resolve } from "node:path";
 import { openCardDatabase } from "./db.js";
 import { ApiError, cardNotFound } from "./errors.js";
 import { presets } from "./presets.js";
@@ -126,7 +125,7 @@ export function createAppServer(options: AppServerOptions = {}) {
     (typeof configured === "string" ? configured.split(",") : configured).map(origin => origin.trim()),
   );
   const staticRoot = findStaticRoot(options.staticWebDir);
-  const db = openCardDatabase(options.dbPath ?? resolve(import.meta.dirname, "../data/christmas.sqlite"));
+  const db = openCardDatabase(options.dbPath ?? "./data/christmas.sqlite");
 
   async function handle(request: IncomingMessage, response: ServerResponse) {
     const target = request.url ?? "/";

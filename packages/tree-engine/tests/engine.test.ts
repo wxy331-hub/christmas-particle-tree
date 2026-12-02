@@ -1,4 +1,6 @@
+import * as THREE from "three";
 import { describe, expect, it } from "vitest";
+import { createScene } from "../src/renderer";
 import {
   buildEqualArcLengthUTable,
   computeCameraFraming,
@@ -207,5 +209,57 @@ describe("tree-engine seamless 10s timeline & quality monitor", () => {
     foliage.dispose();
     ribbon.dispose();
     vortex.dispose();
+  });
+
+  it("initializes createScene cleanly and supports paused resize, revealProgress, and preset switching without TDZ errors", () => {
+    let renderCalls = 0;
+    let firstFrameNotified = false;
+    const fakeCanvas = {
+      clientWidth: 800,
+      clientHeight: 600,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      hasPointerCapture: () => false,
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {},
+    } as unknown as HTMLCanvasElement;
+
+    const scene = createScene(fakeCanvas, {
+      quality: "lite",
+      autoPlay: false,
+      enableInteraction: true,
+      initialRevealProgress: 0.06,
+      onFirstFrame: () => {
+        firstFrameNotified = true;
+      },
+      rendererAdapter: {
+        outputColorSpace: THREE.SRGBColorSpace,
+        setClearColor: () => {},
+        setPixelRatio: () => {},
+        setSize: () => {},
+        render: () => {
+          renderCalls += 1;
+        },
+        dispose: () => {},
+      },
+    });
+
+    expect(scene.getRevealProgress()).toBeCloseTo(0.06, 5);
+    scene.renderAt(0);
+    expect(firstFrameNotified).toBe(true);
+    expect(renderCalls).toBe(1);
+
+    // Paused resize must immediately re-render so canvas is never left blank
+    scene.resize(390, 844, 2);
+    expect(renderCalls).toBe(2);
+
+    // Paused setRevealProgress must re-render immediately
+    scene.setRevealProgress(0.55);
+    expect(scene.getRevealProgress()).toBeCloseTo(0.55, 5);
+    expect(renderCalls).toBe(3);
+
+    scene.setPreset("aurora-snow");
+    expect(scene.getPreset().id).toBe("aurora-snow");
+    scene.dispose();
   });
 });

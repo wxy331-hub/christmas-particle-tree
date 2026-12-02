@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders } from "node:http";
+import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Server } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { text } from "node:stream/consumers";
@@ -22,6 +22,10 @@ let closeServer: (() => Promise<void>) | undefined;
 async function listen(options: AppServerOptions = {}) {
   const { server, close } = createAppServer({ dbPath: ":memory:", now: () => clockMs, ...options });
   closeServer = close;
+  await listenOnTestPort(server);
+}
+
+async function listenOnTestPort(server: Server) {
   const listening = once(server, "listening");
   server.listen(0, "127.0.0.1");
   await listening;
@@ -377,33 +381,36 @@ describe("反向代理客户端 IP 限流", () => {
   });
 });
 
+function seedLegacyDatabase(dbPath: string) {
+  const legacy = new DatabaseSync(dbPath);
+  try {
+    legacy.exec(`
+      CREATE TABLE cards (
+        slug TEXT PRIMARY KEY,
+        preset_id TEXT NOT NULL,
+        headline TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        message TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        spark_count INTEGER NOT NULL DEFAULT 0 CHECK (spark_count >= 0),
+        view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
+        created_at TEXT NOT NULL
+      ) STRICT, WITHOUT ROWID;
+    `);
+    legacy.prepare(`
+      INSERT INTO cards (slug, preset_id, headline, recipient, message, sender, view_count, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run("Legacy01", "aurora-snow", "冬日来信", greeting.recipient, greeting.message, "小周", 4, timestamp);
+  } finally {
+    legacy.close();
+  }
+}
+
 it("旧版磁盘库启动时补列，旧卡按 instant 读取，新建的 summon 卡重启后仍可读取", async () => {
   const dir = await mkdtemp(join(testDir, ".migration-test-"));
   const dbPath = join(dir, "cards.sqlite");
   try {
-    const legacy = new DatabaseSync(dbPath);
-    try {
-      legacy.exec(`
-        CREATE TABLE cards (
-          slug TEXT PRIMARY KEY,
-          preset_id TEXT NOT NULL,
-          headline TEXT NOT NULL,
-          recipient TEXT NOT NULL,
-          message TEXT NOT NULL,
-          sender TEXT NOT NULL,
-          spark_count INTEGER NOT NULL DEFAULT 0 CHECK (spark_count >= 0),
-          view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
-          created_at TEXT NOT NULL
-        ) STRICT, WITHOUT ROWID;
-      `);
-      legacy.prepare(`
-        INSERT INTO cards (slug, preset_id, headline, recipient, message, sender, view_count, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run("Legacy01", "aurora-snow", "冬日来信", greeting.recipient, greeting.message, "小周", 4, timestamp);
-    } finally {
-      legacy.close();
-    }
-
+    seedLegacyDatabase(dbPath);
     await listen({ dbPath });
     expect(json(await send("GET", "/api/cards/Legacy01"), 200)).toMatchObject({
       card: { slug: "Legacy01", presetId: "aurora-snow", revealMode: "instant", ...greeting, viewCount: 5, createdAt: timestamp },
@@ -425,6 +432,40 @@ it("旧版磁盘库启动时补列，旧卡按 instant 读取，新建的 summon
   } finally {
     await closeServer?.();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("未传 dbPath 时，服务在工作目录的 ./data/christmas.sqlite 迁移旧卡并写入新卡", async () => {
+  const originalCwd = process.cwd();
+  const tempDir = await mkdtemp(join(testDir, ".default-db-test-"));
+  try {
+    process.chdir(tempDir);
+    await mkdir("data");
+    const dbPath = "./data/christmas.sqlite";
+    seedLegacyDatabase(dbPath);
+
+    const app = createAppServer();
+    let newCard: Card;
+    try {
+      await listenOnTestPort(app.server);
+      expect(json(await send("GET", "/api/cards/Legacy01"), 200)).toMatchObject({
+        card: { slug: "Legacy01", revealMode: "instant", ...greeting, viewCount: 5 },
+      });
+      newCard = await createCard({ revealMode: "summon" });
+    } finally {
+      await app.close();
+    }
+
+    const migrated = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(migrated.prepare("SELECT reveal_mode FROM cards WHERE slug = ?").get(newCard.slug))
+        .toMatchObject({ reveal_mode: "summon" });
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    process.chdir(originalCwd);
+    await rm(tempDir, { recursive: true, force: true });
   }
 });
 

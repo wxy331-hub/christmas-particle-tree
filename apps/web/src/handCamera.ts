@@ -253,7 +253,18 @@ export class HandCameraController {
     try {
       await this.videoEl.play();
     } catch {
-      // Ignore play interruption if cancelled
+      if (this.sessionId !== currentSession) {
+        acquiredStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.cleanupSessionResources();
+      this.status = "error";
+      this.callbacks.onStatusChange(
+        "error",
+        "摄像头画面未能正常播放，请点击重试或使用星轨进度。",
+        "unknown"
+      );
+      return;
     }
 
     if (this.sessionId !== currentSession) {

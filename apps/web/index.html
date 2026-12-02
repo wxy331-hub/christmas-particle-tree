@@ -8,6 +8,18 @@
     />
     <meta name="theme-color" content="#020105" />
     <title>Merry Christmas · 定制三维粒子圣诞树</title>
+    <style>
+      html.is-card-route-booting .scene-poster,
+      html.is-card-route-booting .scene-canvas,
+      html.is-card-route-booting .greeting-title {
+        opacity: 0 !important;
+      }
+    </style>
+    <script>
+      if (/^\/c\/[^/?#]+\/?$/.test(window.location.pathname)) {
+        document.documentElement.classList.add("is-card-route-booting");
+      }
+    </script>
   </head>
   <body>
     <main id="stage" class="stage" aria-label="三维粒子圣诞树互动贺卡">

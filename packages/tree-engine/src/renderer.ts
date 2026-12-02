@@ -44,6 +44,15 @@ export interface GestureSceneInput {
   polarOffset?: number;
 }
 
+export interface RendererAdapter {
+  outputColorSpace: string;
+  setClearColor: (color: THREE.ColorRepresentation, alpha?: number) => void;
+  setPixelRatio: (value: number) => void;
+  setSize: (width: number, height: number, updateStyle?: boolean) => void;
+  render: (scene: THREE.Scene, camera: THREE.Camera) => void;
+  dispose: () => void;
+}
+
 export interface SceneOptions {
   presetId?: PresetId;
   quality?: QualityTier;
@@ -52,6 +61,7 @@ export interface SceneOptions {
   autoPlay?: boolean;
   enableInteraction?: boolean;
   autoStepDown?: boolean;
+  rendererAdapter?: RendererAdapter;
   onFirstFrame?: () => void;
   onQualityChange?: (tier: QualityTier) => void;
   onCameraOffsetChange?: (isOffset: boolean) => void;
@@ -118,12 +128,14 @@ export function createScene(
   const autoStepDown = options.autoStepDown ?? true;
   const enableInteraction = options.enableInteraction ?? false;
 
-  const renderer = new THREE.WebGLRenderer({
-    canvas,
-    antialias: true,
-    alpha: false,
-    powerPreference: "high-performance",
-  });
+  const renderer: RendererAdapter =
+    options.rendererAdapter ??
+    new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      alpha: false,
+      powerPreference: "high-performance",
+    });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.setClearColor(new THREE.Color(currentPreset.backgroundHex), 1);
 
@@ -385,6 +397,14 @@ export function createScene(
     }
   }
 
+  const timeline = new PlaybackTimeline(0, options.autoPlay ?? true);
+  const frameMonitor = new FrameBudgetMonitor(3000, 2000, 35);
+  let rafId: number | null = null;
+  let prevFrameMs: number | null = null;
+  let firstFrameFired = false;
+  let contextLost = false;
+  let disposed = false;
+
   function resize(widthCssPx: number, heightCssPx: number, dpr?: number): void {
     viewportWidth = Math.max(1, widthCssPx);
     viewportHeight = Math.max(1, heightCssPx);
@@ -423,14 +443,6 @@ export function createScene(
   }
 
   resize(viewportWidth, viewportHeight);
-
-  const timeline = new PlaybackTimeline(0, options.autoPlay ?? true);
-  const frameMonitor = new FrameBudgetMonitor(3000, 2000, 35);
-  let rafId: number | null = null;
-  let prevFrameMs: number | null = null;
-  let firstFrameFired = false;
-  let contextLost = false;
-  let disposed = false;
 
   function updateSparkBurst(nowMs: number): number {
     if (sparkBurstStartMs === null) return 0;

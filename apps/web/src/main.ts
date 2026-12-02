@@ -269,6 +269,8 @@ let underlyingView: ViewState = {
 let activeView: ViewState = underlyingView;
 let isCreatorPreviewMode = false;
 let isReEditingAfterGenerate = false;
+let editingFromGeneratedSlug: string | null = null;
+let sparkCooldownUntilMs = 0;
 let isUiHidden = false;
 let wishCollapsedBeforeHide = false;
 let stagePanelOpenBeforeHide = false;
@@ -542,8 +544,16 @@ function renderWishCardUI(
   btnToggleWish.setAttribute("aria-expanded", collapsed ? "false" : "true");
   btnToggleWish.textContent = collapsed ? "展开祝福" : "收起祝福";
 
-  sparkFeedbackEl.hidden = true;
-  updateSparkButtonDisplay(card.sparkCount, viewerHasSparked, false);
+  const cooldownRemSec = Math.ceil((sparkCooldownUntilMs - Date.now()) / 1000);
+  if (!viewerHasSparked && !isCreatorPreviewMode && cooldownRemSec > 0) {
+    updateSparkButtonDisplay(card.sparkCount, false, false);
+    btnSpark.disabled = true;
+    sparkFeedbackEl.textContent = `点亮太频繁，请 ${cooldownRemSec} 秒后再试。`;
+    sparkFeedbackEl.hidden = false;
+  } else {
+    sparkFeedbackEl.hidden = true;
+    updateSparkButtonDisplay(card.sparkCount, viewerHasSparked, false);
+  }
 }
 
 function renderSealedCardUI(card: WishCardRecord): void {
@@ -984,6 +994,7 @@ const activeSlugRoute = parseSlugFromLocation();
 
 async function loadCardRoute(slug: string): Promise<void> {
   if (!isValidSlug(slug)) {
+    document.documentElement.classList.remove("is-card-route-booting");
     stageEl.classList.remove("is-awaiting-card");
     loadingPillEl.hidden = true;
     underlyingView = {
@@ -1056,6 +1067,7 @@ async function loadCardRoute(slug: string): Promise<void> {
       }
     }
 
+    document.documentElement.classList.remove("is-card-route-booting");
     stageEl.classList.remove("is-awaiting-card");
     if (webglReady && !webglDegraded) {
       posterEl.classList.add("is-hidden");
@@ -1064,6 +1076,7 @@ async function loadCardRoute(slug: string): Promise<void> {
   } catch (err) {
     window.clearTimeout(slowTimer);
     loadingPillEl.hidden = true;
+    document.documentElement.classList.remove("is-card-route-booting");
     stageEl.classList.remove("is-awaiting-card");
 
     const is404 = err instanceof ApiClientError && err.detail.status === 404;
@@ -1158,17 +1171,25 @@ btnSpark.addEventListener("click", async () => {
     if (err instanceof ApiClientError && err.detail.status === 429) {
       const waitSec = err.detail.retryAfterSeconds;
       if (waitSec && waitSec > 0) {
-        let remaining = waitSec;
-        btnSpark.disabled = true;
-        sparkFeedbackEl.textContent = `点亮太频繁，请 ${remaining} 秒后再试。`;
-        announcePolite(sparkFeedbackEl.textContent);
+        sparkCooldownUntilMs = Date.now() + waitSec * 1000;
+        if (!dialogEl.open && !isCreatorPreviewMode) {
+          btnSpark.disabled = true;
+          sparkFeedbackEl.textContent = `点亮太频繁，请 ${waitSec} 秒后再试。`;
+          sparkFeedbackEl.hidden = false;
+        }
+        announcePolite(`点亮太频繁，请 ${waitSec} 秒后再试。`);
         sparkRetryTimer = window.setInterval(() => {
-          remaining -= 1;
+          const remaining = Math.ceil((sparkCooldownUntilMs - Date.now()) / 1000);
           if (remaining <= 0) {
             window.clearInterval(sparkRetryTimer);
-            btnSpark.disabled = false;
-            sparkFeedbackEl.hidden = true;
-          } else {
+            sparkCooldownUntilMs = 0;
+            if (!dialogEl.open && !isCreatorPreviewMode && !underlyingView.viewerHasSparked) {
+              btnSpark.disabled = false;
+              sparkFeedbackEl.hidden = true;
+            }
+          } else if (!dialogEl.open && !isCreatorPreviewMode) {
+            btnSpark.disabled = true;
+            sparkFeedbackEl.hidden = false;
             sparkFeedbackEl.textContent = `点亮太频繁，请 ${remaining} 秒后再试。`;
           }
         }, 1000);
@@ -1539,9 +1560,10 @@ function openCustomizeDialog(mode: "draft" | "result" | "new-from-friend"): void
     return;
   }
 
-  if (mode === "new-from-friend") {
-    isReEditingAfterGenerate = false;
-  }
+    if (mode === "new-from-friend") {
+      isReEditingAfterGenerate = false;
+      editingFromGeneratedSlug = null;
+    }
 
   btnSubmitCard.textContent = isReEditingAfterGenerate
     ? "生成新链接"
@@ -1628,6 +1650,7 @@ formEl.addEventListener("submit", async (e) => {
     const shareUrl = new URL(sharePath, window.location.origin).toString();
     saveGeneratedState({ card, shareUrl });
     isReEditingAfterGenerate = false;
+    editingFromGeneratedSlug = null;
 
     if (dialogEl.open) {
       outputShareUrlEl.value = shareUrl;
@@ -1707,20 +1730,24 @@ btnCopyUrl.addEventListener("click", async () => {
 btnContinueEdit.addEventListener("click", () => {
   if (!lastGeneratedResult) return;
   const { card } = lastGeneratedResult;
-  const editDraft: CardDraftInput = {
-    presetId: card.presetId,
-    revealMode: isRevealMode(card.revealMode) ? card.revealMode : "summon",
-    headline: card.headline === "Merry Christmas" ? "" : card.headline,
-    recipient: card.recipient,
-    message: card.message,
-    sender: card.sender,
-  };
-  saveDraftState(editDraft);
+  // Seed draft from generated card only on first re-edit of this slug; preserve subsequent unsaved edits!
+  if (editingFromGeneratedSlug !== card.slug) {
+    const editDraft: CardDraftInput = {
+      presetId: card.presetId,
+      revealMode: isRevealMode(card.revealMode) ? card.revealMode : "summon",
+      headline: card.headline === "Merry Christmas" ? "" : card.headline,
+      recipient: card.recipient,
+      message: card.message,
+      sender: card.sender,
+    };
+    saveDraftState(editDraft);
+    editingFromGeneratedSlug = card.slug;
+  }
   isReEditingAfterGenerate = true;
   btnSubmitCard.textContent = "生成新链接";
   resultViewEl.hidden = true;
   formViewEl.hidden = false;
-  populateFormFromDraft(editDraft);
+  populateFormFromDraft(memoryDraft);
   handleDraftLivePreview();
   inputRecipient.focus();
 });
@@ -1738,6 +1765,7 @@ btnCreateAnother.addEventListener("click", () => {
   };
   saveDraftState(freshDraft);
   isReEditingAfterGenerate = false;
+  editingFromGeneratedSlug = null;
   btnSubmitCard.textContent = "生成专属链接";
   resultViewEl.hidden = true;
   formViewEl.hidden = false;
